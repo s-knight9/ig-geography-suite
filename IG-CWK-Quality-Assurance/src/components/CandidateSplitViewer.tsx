@@ -6,6 +6,10 @@ export interface CandidateSplitViewerProps {
   candidate?: StudentSubmission;
   student?: StudentSubmission;
   initialStage?: 'Draft' | 'Final' | 'Compare';
+  reportList?: StudentSubmission[];
+  currentReportIndex?: number;
+  onNextReport?: () => void;
+  onPrevReport?: () => void;
   onClose: () => void;
   onUpdateStudent?: (updated: StudentSubmission) => void;
   onUploadFinal?: (student: StudentSubmission) => void;

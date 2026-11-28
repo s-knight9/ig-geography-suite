@@ -29,6 +29,8 @@ import {
   formatCompletenessPreScanForPrompt,
   buildCwkEvaluationSystemPrompt,
   postProcessEvaluationResult,
+  calculateGeographyCWKWords,
+  DEFAULT_IGCSE_WORD_LIMIT,
 } from "./src/utils/cwkGradingRules";
 
 dotenv.config();
@@ -924,8 +926,13 @@ Constraints:
 
     try {
       let text = req.body.text;
+      const requestedWordLimit =
+        typeof req.body.wordLimit === "number" && req.body.wordLimit > 0
+          ? req.body.wordLimit
+          : DEFAULT_IGCSE_WORD_LIMIT;
 
       let preScanSummary = "";
+      let deterministicWordCount: ReturnType<typeof calculateGeographyCWKWords> | null = null;
       let contentsPayload: any[] = [];
       if (text && text.startsWith("data:")) {
         const matches = text.match(/^data:(.+?);base64,(.+)$/);
@@ -954,6 +961,9 @@ Constraints:
             preScanSummary = formatCompletenessPreScanForPrompt(
               analyzeCourseworkCompleteness(segmentedPageText)
             );
+            deterministicWordCount = calculateGeographyCWKWords(segmentedPageText, {
+              wordLimit: requestedWordLimit,
+            });
           }
           const systemPrompt = buildCwkEvaluationSystemPrompt(preScanSummary);
           contentsPayload = [
@@ -978,6 +988,9 @@ Constraints:
           preScanSummary = formatCompletenessPreScanForPrompt(
             analyzeCourseworkCompleteness(text)
           );
+          deterministicWordCount = calculateGeographyCWKWords(text, {
+            wordLimit: requestedWordLimit,
+          });
         }
         const systemPrompt = buildCwkEvaluationSystemPrompt(preScanSummary);
         contentsPayload = [text, systemPrompt];
@@ -999,6 +1012,21 @@ Constraints:
       }
       
       let result = postProcessEvaluationResult(JSON.parse(rawText));
+      if (deterministicWordCount) {
+        result.word_counts = {
+          evaluated_payload: deterministicWordCount.evaluated_payload,
+          excluded_ancillaries: deterministicWordCount.excluded_ancillaries,
+          raw_file_extract: deterministicWordCount.raw_file_extract,
+          word_limit: deterministicWordCount.wordLimit,
+          warning_word_limit: deterministicWordCount.warningWordLimit,
+          is_in_warning_zone: deterministicWordCount.warningZone.isInWarningZone,
+          is_overshoot: deterministicWordCount.overshoot.isOvershoot,
+          overshoot_by: deterministicWordCount.overshoot.overshootBy,
+          overshoot_page: deterministicWordCount.overshoot.page ?? undefined,
+          cutoff_anchor_quote: deterministicWordCount.overshoot.cutoffAnchorQuote || undefined,
+          breakdown: deterministicWordCount.breakdown,
+        };
+      }
       
       clearInterval(keepAliveInterval);
       res.write(JSON.stringify(result));

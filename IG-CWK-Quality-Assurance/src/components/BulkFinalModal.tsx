@@ -5,6 +5,7 @@ import { EvaluationResult, ComparativeEvaluationResult } from '../types';
 import { parseCandidateName } from '../nameParser';
 import { normalizeEvaluationResult } from '../utils/ragStyles';
 import { extractPageSegmentedTextFromPdf } from '../utils/pdfTextExtractor';
+import { calculateGeographyCWKWords } from '../utils/cwkGradingRules';
 
 interface BulkFinalModalProps {
   isOpen: boolean;
@@ -97,10 +98,23 @@ export default function BulkFinalModal({ isOpen, onClose, students, currentClass
                     // But we want to store it as a Final piece and have its criteria scores.
                     // Wait, the compare prompt returns `cwk2_total_score` and `cwk1_total_score` and `criteria` array.
                     // We can map this to a regular evaluation for Final.
+                    const finalWordCount = calculateGeographyCWKWords(finalContent);
                     const finalEval = normalizeEvaluationResult({
                        total_score: data.cwk2_total_score || 0,
                        moderator_executive_summary: "Comparative Analysis: " + (data.moderator_executive_summary || ""),
-                       word_counts: { evaluated_payload: 0, excluded_ancillaries: 0, raw_file_extract: 0 },
+                       word_counts: {
+                         evaluated_payload: finalWordCount.evaluated_payload,
+                         excluded_ancillaries: finalWordCount.excluded_ancillaries,
+                         raw_file_extract: finalWordCount.raw_file_extract,
+                         word_limit: finalWordCount.wordLimit,
+                         warning_word_limit: finalWordCount.warningWordLimit,
+                         is_in_warning_zone: finalWordCount.warningZone.isInWarningZone,
+                         is_overshoot: finalWordCount.overshoot.isOvershoot,
+                         overshoot_by: finalWordCount.overshoot.overshootBy,
+                         overshoot_page: finalWordCount.overshoot.page ?? undefined,
+                         cutoff_anchor_quote: finalWordCount.overshoot.cutoffAnchorQuote || undefined,
+                         breakdown: finalWordCount.breakdown,
+                       },
                        scores: {
                          ao1_knowledge: {
                             score: data.criteria?.ao1_knowledge?.cwk2_score || 0,

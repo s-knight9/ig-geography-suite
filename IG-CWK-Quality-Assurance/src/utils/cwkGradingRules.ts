@@ -14,6 +14,24 @@ import type {
 } from '../types';
 
 export { DEFAULT_INCOMPLETE_EBI_NOTICE };
+export {
+  calculateGeographyCWKWords,
+  DEFAULT_IGCSE_SOFT_WORD_LIMIT,
+  DEFAULT_IGCSE_WORD_LIMIT,
+  DEFAULT_MIN_ANNOTATION_WORDS,
+} from './wordCountParser';
+export type {
+  WordCountOptions,
+  TextBlockCategory,
+  WordZone,
+  WordBlockSegment,
+  ParsedWordBlock,
+  WarningThresholdInfo,
+  OvershootThresholdInfo,
+  WordCountBreakdown,
+  GeographyWordCountResult,
+  WordCountDocumentInput,
+} from './wordCountParser';
 
 export const MISSING_HYPOTHESIS_JUSTIFICATION_EBI =
   'Hypotheses justification missing — provide geographical justification for each hypothesis.';

@@ -232,7 +232,7 @@ export async function saveDirectoryData(data: StudentSubmission[]) {
   await batch.commit();
 }
 
-function getSubmissionDocId(s: Partial<StudentSubmission>): string {
+export function getSubmissionDocId(s: Partial<StudentSubmission>): string {
   const cleanName = (name?: string) => (name || 'student').replace(/\s*-\s*(DRAFT|FINAL|Draft|Final)$/i, '').trim().toLowerCase();
   const cls = (s.className || 'default_class').trim().toLowerCase();
   const asn = (s.assignmentName || 'default_assignment').trim().toLowerCase();

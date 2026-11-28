@@ -1,18 +1,31 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { EvaluationResult } from '../types';
-import { Folder, Moon, Sun, Edit2, Trophy, CheckCircle2, AlertCircle, BookOpen, Info } from 'lucide-react';
+import { Folder, Moon, Sun, Edit2, Trophy, BookOpen, Info, AlertTriangle } from 'lucide-react';
 import { StudentSubmission } from '../db';
 import ArchiveModal from './ArchiveModal';
 import { parseCandidateName } from '../nameParser';
 import { EditableFeedbackList } from './EditableFeedbackList';
 import { CriterionRubricDrawer, CriterionRubricTable } from './CriterionRubricDrawer';
 import { CwkFeedbackItem, getDraftGradeAndBand, normalizeEvaluationResult } from '../utils/ragStyles';
-import { DEFAULT_INCOMPLETE_EBI_NOTICE } from '../utils/cwkGradingRules';
+import { DEFAULT_INCOMPLETE_EBI_NOTICE, calculateGeographyCWKWords } from '../utils/cwkGradingRules';
+import { resolveWarningWordLimit } from '../utils/wordCountParser';
+import { HeaderReportNav, FloatingSideReportArrows, ReportNavigationProps } from './ReportNavigationControls';
+import {
+  WordLimitOvershootBanner,
+  ParsedDocumentOvershootPreview,
+  readWordLimitPreference,
+  writeWordLimitPreference,
+  clampWordLimit,
+} from './WordLimitOvershootBanner';
 
 interface ModerationResultsProps {
   key?: string;
   evaluation: EvaluationResult;
   candidateName: string;
+  documentText?: string;
+  initialTeacherMarks?: Record<string, number>;
+  onDraftChange?: (marks: Record<string, number>, updatedEval: EvaluationResult) => void;
+  reportNav?: ReportNavigationProps;
   isDarkMode: boolean;
   toggleDarkMode: () => void;
   onExit: () => void;
@@ -25,9 +38,27 @@ interface ModerationResultsProps {
   renderBatchActions?: (teacherMarks: Record<string, number>) => React.ReactNode;
 }
 
-export default function ModerationResults({ evaluation, candidateName, isDarkMode, toggleDarkMode, onExit, onOpenDirectory, prefilledStudent, savedSubmission, uploadedFile, uploadedStage, isBatchMode, renderBatchActions }: ModerationResultsProps) {
+export default function ModerationResults({
+  evaluation,
+  candidateName,
+  documentText,
+  initialTeacherMarks,
+  onDraftChange,
+  reportNav,
+  isDarkMode,
+  toggleDarkMode,
+  onExit,
+  onOpenDirectory,
+  prefilledStudent,
+  savedSubmission,
+  uploadedFile,
+  uploadedStage,
+  isBatchMode,
+  renderBatchActions,
+}: ModerationResultsProps) {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isSavingToDirectory, setIsSavingToDirectory] = useState(false);
+  const [wordLimit, setWordLimit] = useState<number>(readWordLimitPreference);
   const { formattedName } = parseCandidateName(candidateName);
   const activeSubmissionMeta = savedSubmission || prefilledStudent || null;
   const resolvedStage: 'Draft' | 'Final' = uploadedStage || (prefilledStudent ? 'Final' : 'Draft');
@@ -35,6 +66,46 @@ export default function ModerationResults({ evaluation, candidateName, isDarkMod
   // Clone and normalize evaluation so feedback items use structured CwkFeedbackItem objects
   const [editableEvaluation, setEditableEvaluation] = useState<EvaluationResult>(() => normalizeEvaluationResult(evaluation));
   const summaryTextareaRef = React.useRef<HTMLTextAreaElement | null>(null);
+
+  const handleWordLimitChange = (nextLimit: number) => {
+    setWordLimit(writeWordLimitPreference(nextLimit));
+  };
+
+  const parsedWordCount = useMemo(
+    () => (documentText && documentText.trim() ? calculateGeographyCWKWords(documentText, { wordLimit }) : null),
+    [documentText, wordLimit]
+  );
+  const [showOvershootPreview, setShowOvershootPreview] = useState<boolean>(() => {
+    const initialMax = readWordLimitPreference();
+    const initialWarn = resolveWarningWordLimit(initialMax);
+    return Boolean(
+      (parsedWordCount && parsedWordCount.warningZone.isInWarningZone) ||
+      (evaluation.word_counts?.evaluated_payload ?? 0) > initialWarn
+    );
+  });
+
+  useEffect(() => {
+    if (parsedWordCount?.warningZone.isInWarningZone) {
+      setShowOvershootPreview(true);
+    }
+  }, [parsedWordCount?.warningZone.isInWarningZone]);
+
+  const effectiveEvaluatedWords =
+    parsedWordCount?.evaluated_payload ?? evaluation.word_counts?.evaluated_payload ?? 0;
+  const effectiveWarningLimit =
+    parsedWordCount?.warningWordLimit ?? resolveWarningWordLimit(wordLimit);
+  const effectiveExcludedWords =
+    parsedWordCount?.excluded_ancillaries ?? evaluation.word_counts?.excluded_ancillaries ?? 0;
+  const effectiveRawWords =
+    parsedWordCount?.raw_file_extract ?? evaluation.word_counts?.raw_file_extract ?? 0;
+  const effectiveBreakdown = parsedWordCount?.breakdown ?? evaluation.word_counts?.breakdown;
+  const effectiveWarningPage = parsedWordCount?.warningZone.page ?? null;
+  const effectiveOvershootPage =
+    parsedWordCount?.overshoot.page ?? evaluation.word_counts?.overshoot_page ?? null;
+  const isWordLimitWarningZone =
+    effectiveEvaluatedWords > effectiveWarningLimit && effectiveEvaluatedWords <= wordLimit;
+  const isWordLimitOvershoot = effectiveEvaluatedWords > wordLimit;
+  const showWordAlertBanner = effectiveEvaluatedWords > effectiveWarningLimit;
 
   React.useEffect(() => {
     const el = summaryTextareaRef.current;
@@ -44,10 +115,11 @@ export default function ModerationResults({ evaluation, candidateName, isDarkMod
   }, [editableEvaluation.moderator_executive_summary]);
 
   const handleExecutiveSummaryChange = (newSummary: string) => {
-    setEditableEvaluation(prev => ({
-      ...prev,
-      moderator_executive_summary: newSummary,
-    }));
+    setEditableEvaluation(prev => {
+      const next = { ...prev, moderator_executive_summary: newSummary };
+      onDraftChange?.(teacherMarks, next);
+      return next;
+    });
   };
   
   const handleFeedbackChange = (ao: string, type: 'www' | 'ebi', newArray: CwkFeedbackItem[]) => {
@@ -56,6 +128,7 @@ export default function ModerationResults({ evaluation, candidateName, isDarkMod
         if (copy.scores[ao]) {
            copy.scores[ao][type] = newArray;
         }
+        onDraftChange?.(teacherMarks, copy);
         return copy;
      });
   };
@@ -71,7 +144,10 @@ export default function ModerationResults({ evaluation, candidateName, isDarkMod
   const [teacherMarks, setTeacherMarks] = useState<Record<string, number>>(() => {
     const initialMarks: Record<string, number> = {};
     criteriaData.forEach(crit => {
-      initialMarks[crit.scoreKey] = (evaluation?.scores as any)?.[crit.scoreKey]?.score || 0;
+      initialMarks[crit.scoreKey] =
+        initialTeacherMarks?.[crit.scoreKey] ??
+        (evaluation?.scores as any)?.[crit.scoreKey]?.score ??
+        0;
     });
     return initialMarks;
   });
@@ -79,7 +155,11 @@ export default function ModerationResults({ evaluation, candidateName, isDarkMod
   const handleTeacherMarkChange = (scoreKey: string, newValue: number) => {
     if (newValue < 0) newValue = 0;
     if (newValue > 12) newValue = 12;
-    setTeacherMarks(prev => ({ ...prev, [scoreKey]: newValue }));
+    setTeacherMarks(prev => {
+      const next = { ...prev, [scoreKey]: newValue };
+      onDraftChange?.(next, editableEvaluation);
+      return next;
+    });
   };
 
   const totalTeacherMark = (Object.values(teacherMarks) as number[]).reduce((sum, mark) => sum + mark, 0);
@@ -119,8 +199,12 @@ export default function ModerationResults({ evaluation, candidateName, isDarkMod
   
   return (
     <div className={`igqa-printable-report flex flex-col min-h-screen bg-slate-50 dark:bg-slate-900 font-sans text-slate-900 dark:text-slate-100 print:bg-white print:text-slate-900 ${isDarkMode ? 'dark' : ''}`}>
+      {reportNav && reportNav.totalReports > 1 && (
+        <FloatingSideReportArrows {...reportNav} />
+      )}
+
       {/* Header */}
-      <header className="print:hidden flex items-center justify-between h-20 px-8 bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 shrink-0 sticky top-0 z-10 transition-colors">
+      <header className="print:hidden flex items-center justify-between h-20 px-8 bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 shrink-0 sticky top-0 z-20 transition-colors">
         <div className="flex items-center gap-4">
           <div className="w-12 h-12 bg-blue-600 dark:bg-blue-600 rounded-lg flex items-center justify-center text-white font-extrabold text-xl shadow-sm">IG</div>
           <div>
@@ -129,6 +213,9 @@ export default function ModerationResults({ evaluation, candidateName, isDarkMod
           </div>
         </div>
         <div className="flex items-center gap-4">
+          {reportNav && reportNav.totalReports > 1 && (
+            <HeaderReportNav {...reportNav} />
+          )}
           <button onClick={onOpenDirectory} className="w-10 h-10 rounded-full border border-slate-200 dark:border-slate-600 flex items-center justify-center text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors">
             <Folder className="w-5 h-5" />
           </button>
@@ -144,6 +231,24 @@ export default function ModerationResults({ evaluation, candidateName, isDarkMod
           </div>
         </div>
       </header>
+
+      {showWordAlertBanner && (
+        <div className="sticky top-20 z-30 print:hidden">
+          <WordLimitOvershootBanner
+            totalWords={effectiveEvaluatedWords}
+            wordLimit={wordLimit}
+            warningWordLimit={effectiveWarningLimit}
+            warningPage={effectiveWarningPage}
+            overshootPage={effectiveOvershootPage}
+            onWordLimitChange={handleWordLimitChange}
+            onToggleTextPreview={
+              parsedWordCount ? () => setShowOvershootPreview(v => !v) : undefined
+            }
+            isTextPreviewOpen={showOvershootPreview}
+            sticky={false}
+          />
+        </div>
+      )}
 
       <main className="max-w-7xl mx-auto w-full px-8 py-8 space-y-6 print:px-0 print:py-0 print:space-y-3">
         {/* Print-Only Page 1 Top Header Bar */}
@@ -200,7 +305,7 @@ export default function ModerationResults({ evaluation, candidateName, isDarkMod
               </span>
               <div className="flex items-baseline gap-1.5">
                 <span className="text-2xl font-black text-slate-900 leading-none">
-                  {evaluation.word_counts.evaluated_payload}
+                  {effectiveEvaluatedWords}
                 </span>
                 <span className="text-[10px] font-bold text-slate-400 uppercase">Words</span>
               </div>
@@ -244,14 +349,52 @@ export default function ModerationResults({ evaluation, candidateName, isDarkMod
             </div>
           </div>
 
-          <div className="bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 p-6 shadow-sm flex flex-col items-center justify-center">
-            <p className="text-xs font-bold text-slate-400 tracking-widest uppercase mb-2">Word Count</p>
+          <div
+            className={`rounded-2xl border p-6 shadow-sm flex flex-col items-center justify-center transition-colors ${
+              isWordLimitOvershoot
+                ? 'bg-red-100/80 dark:bg-red-950/40 border-red-300 dark:border-red-800'
+                : isWordLimitWarningZone
+                  ? 'bg-amber-100/80 dark:bg-amber-950/35 border-amber-300 dark:border-amber-700'
+                  : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700'
+            }`}
+          >
+            <p
+              className={`text-xs font-bold tracking-widest uppercase mb-2 flex items-center gap-1 ${
+                isWordLimitOvershoot
+                  ? 'text-red-600 dark:text-red-400'
+                  : isWordLimitWarningZone
+                    ? 'text-amber-700 dark:text-amber-300'
+                    : 'text-slate-400'
+              }`}
+            >
+              {(isWordLimitOvershoot || isWordLimitWarningZone) && <AlertTriangle className="w-3.5 h-3.5" />}
+              Word Count
+            </p>
             <div className="flex items-baseline gap-2">
-              <span className="text-4xl font-black text-slate-800 dark:text-slate-200">{evaluation.word_counts.evaluated_payload}</span>
-              <span className="text-lg font-bold text-slate-400 uppercase tracking-widest">Words</span>
+              <span
+                className={`text-4xl font-black ${
+                  isWordLimitOvershoot
+                    ? 'text-red-600 dark:text-red-400'
+                    : isWordLimitWarningZone
+                      ? 'text-amber-700 dark:text-amber-300'
+                      : 'text-slate-800 dark:text-slate-200'
+                }`}
+              >
+                {effectiveEvaluatedWords}
+              </span>
+              <span className="text-lg font-bold text-slate-400 uppercase tracking-widest">
+                / {wordLimit}
+              </span>
             </div>
           </div>
         </section>
+
+        {showOvershootPreview && parsedWordCount && (
+          <ParsedDocumentOvershootPreview
+            wordCountResult={parsedWordCount}
+            onWordLimitChange={handleWordLimitChange}
+          />
+        )}
 
         {/* Moderator Executive Summary */}
         <section
@@ -408,27 +551,77 @@ export default function ModerationResults({ evaluation, candidateName, isDarkMod
 
         {/* Word Count Analytics */}
         <section className="bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 p-8 shadow-sm">
-           <h3 className="font-bold text-slate-700 dark:text-slate-300 uppercase tracking-widest text-xs flex items-center gap-3 mb-8">
-              <span className="text-blue-600 dark:text-blue-500 bg-blue-50 dark:bg-blue-900/20 border border-blue-100 dark:border-blue-800 rounded p-1.5 flex items-center justify-center font-mono">T</span>
-              Word Count Analytics
-           </h3>
-           <div className="grid grid-cols-1 md:grid-cols-3 gap-12 border-b border-slate-100 dark:border-slate-700 pb-12 mb-8">
+           <div className="flex flex-wrap items-center justify-between gap-4 mb-8">
+             <h3 className="font-bold text-slate-700 dark:text-slate-300 uppercase tracking-widest text-xs flex items-center gap-3">
+                <span className="text-blue-600 dark:text-blue-500 bg-blue-50 dark:bg-blue-900/20 border border-blue-100 dark:border-blue-800 rounded p-1.5 flex items-center justify-center font-mono">T</span>
+                Word Count Analytics
+             </h3>
+             <label className="print:hidden inline-flex items-center gap-2 text-xs font-bold text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-1.5">
+               <span>Max Word Limit:</span>
+               <input
+                 type="number"
+                 min={100}
+                 max={10000}
+                 step={50}
+                 value={wordLimit}
+                 onChange={(e) => {
+                   const parsed = Number(e.target.value);
+                   if (Number.isFinite(parsed) && parsed >= 100) {
+                     handleWordLimitChange(clampWordLimit(parsed));
+                   }
+                 }}
+                 className="w-20 px-2 py-0.5 rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs font-black text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
+               />
+             </label>
+           </div>
+           <div className="grid grid-cols-1 md:grid-cols-3 gap-12 border-b border-slate-100 dark:border-slate-700 pb-10 mb-8">
               <div>
                  <p className="text-xs font-bold text-slate-400 tracking-widest uppercase mb-2">Evaluated Payload</p>
-                 <p className="text-4xl font-black text-slate-800 dark:text-slate-100 mb-2">{evaluation.word_counts.evaluated_payload}</p>
-                 <p className="text-xs text-slate-500">FQ, Analysis, Conclusion, Eval</p>
+                 <p className={`text-4xl font-black mb-2 ${isWordLimitOvershoot ? 'text-red-600 dark:text-red-400' : 'text-slate-800 dark:text-slate-100'}`}>{effectiveEvaluatedWords}</p>
+                 <p className="text-xs text-slate-500">Body prose + Annotations &ge; 10 words</p>
               </div>
               <div>
                  <p className="text-xs font-bold text-slate-400 tracking-widest uppercase mb-2">Excluded Ancillaries</p>
-                 <p className="text-4xl font-black text-slate-400 dark:text-slate-500 mb-2">{evaluation.word_counts.excluded_ancillaries}</p>
-                 <p className="text-xs text-slate-500">Tables, Maps, Legends, Biblio</p>
+                 <p className="text-4xl font-black text-slate-400 dark:text-slate-500 mb-2">{effectiveExcludedWords}</p>
+                 <p className="text-xs text-slate-500">Headings, Titles, Tables, Biblio, Annotations &lt; 10w</p>
               </div>
               <div>
                  <p className="text-xs font-bold text-slate-400 tracking-widest uppercase mb-2">Raw File Extract</p>
-                 <p className="text-4xl font-black text-slate-800 dark:text-slate-100 mb-2">{evaluation.word_counts.raw_file_extract}</p>
+                 <p className="text-4xl font-black text-slate-800 dark:text-slate-100 mb-2">{effectiveRawWords}</p>
                  <p className="text-xs text-slate-500">Total words processed</p>
               </div>
            </div>
+
+           {effectiveBreakdown && (
+             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-8 text-xs">
+               <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/40 border border-slate-200 dark:border-slate-700">
+                 <span className="text-[11px] font-bold text-slate-400 block">Body Prose (Included)</span>
+                 <span className="text-lg font-black text-emerald-600 dark:text-emerald-400">{effectiveBreakdown.bodyWords}</span>
+               </div>
+               <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/40 border border-slate-200 dark:border-slate-700">
+                 <span className="text-[11px] font-bold text-slate-400 block">Annotations &ge;10w (Included)</span>
+                 <span className="text-lg font-black text-emerald-600 dark:text-emerald-400">{effectiveBreakdown.includedAnnotationWords}</span>
+               </div>
+               <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/40 border border-slate-200 dark:border-slate-700">
+                 <span className="text-[11px] font-bold text-slate-400 block">Short Ann. &lt;10w (Excluded)</span>
+                 <span className="text-lg font-black text-slate-500">{effectiveBreakdown.excludedShortAnnotationWords}</span>
+               </div>
+               <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/40 border border-slate-200 dark:border-slate-700">
+                 <span className="text-[11px] font-bold text-slate-400 block">Headings &amp; Titles (Excluded)</span>
+                 <span className="text-lg font-black text-slate-500">
+                   {effectiveBreakdown.excludedHeadingWords + effectiveBreakdown.excludedFigureTitleWords}
+                 </span>
+               </div>
+               <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/40 border border-slate-200 dark:border-slate-700">
+                 <span className="text-[11px] font-bold text-slate-400 block">Data Tables (Excluded)</span>
+                 <span className="text-lg font-black text-slate-500">{effectiveBreakdown.excludedTableWords}</span>
+               </div>
+               <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/40 border border-slate-200 dark:border-slate-700">
+                 <span className="text-[11px] font-bold text-slate-400 block">References / Biblio (Excluded)</span>
+                 <span className="text-lg font-black text-slate-500">{effectiveBreakdown.excludedReferenceWords}</span>
+               </div>
+             </div>
+           )}
            
            <div className="flex justify-center gap-6">
              {isBatchMode ? (

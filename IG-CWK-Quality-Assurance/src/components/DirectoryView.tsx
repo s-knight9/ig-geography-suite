@@ -35,7 +35,8 @@ import {
   renameAssignment, 
   deleteClass, 
   deleteAssignment, 
-  addOrUpdateSubmission 
+  addOrUpdateSubmission,
+  getSubmissionDocId 
 } from '../db';
 import { EvaluationResult } from '../types';
 import { DeleteConfirmModal } from './DeleteConfirmModal';
@@ -52,7 +53,11 @@ interface DirectoryViewProps {
   isDarkMode: boolean;
   onUploadFinal: (submission: StudentSubmission) => void;
   toggleDarkMode: () => void;
-  onOpenSplitViewer?: (student: StudentSubmission, stage?: 'Draft' | 'Final' | 'Compare') => void;
+  onOpenSplitViewer?: (
+    student: StudentSubmission,
+    stage?: 'Draft' | 'Final' | 'Compare',
+    reportList?: StudentSubmission[]
+  ) => void;
 }
 
 function NewFolderInput({ 
@@ -366,7 +371,7 @@ export default function DirectoryView({
 
   const handleOpenViewer = (student: StudentSubmission, stage: 'Draft' | 'Final' | 'Compare') => {
     if (onOpenSplitViewer) {
-      onOpenSplitViewer(student, stage);
+      onOpenSplitViewer(student, stage, filteredCandidates);
     } else {
       setSelectedStudent(student);
       setViewerStage(stage);
@@ -1246,27 +1251,44 @@ export default function DirectoryView({
       />
 
       {/* Fallback Inline SplitScreenViewer if onOpenSplitViewer was not supplied by App */}
-      {selectedStudent && !onOpenSplitViewer && (
-        <SplitScreenViewer
-          student={selectedStudent}
-          initialStage={viewerStage}
-          onClose={() => setSelectedStudent(null)}
-          onUpdateStudent={(updated) => {
-            setData(prev => prev.map(s => 
-              (s.candidateName === updated.candidateName && s.className === updated.className && s.assignmentName === updated.assignmentName) 
-                ? updated 
-                : s
-            ));
-            setSelectedStudent(updated);
-          }}
-          onUploadFinal={(s) => {
-            setSelectedStudent(null);
-            onUploadFinal(s);
-          }}
-          isDarkMode={isDarkMode}
-          toggleDarkMode={toggleDarkMode}
-        />
-      )}
+      {selectedStudent && !onOpenSplitViewer && (() => {
+        const currentReportIndex = filteredCandidates.findIndex(
+          (s) => getSubmissionDocId(s) === getSubmissionDocId(selectedStudent)
+        );
+        return (
+          <SplitScreenViewer
+            student={selectedStudent}
+            initialStage={viewerStage}
+            reportList={filteredCandidates}
+            currentReportIndex={currentReportIndex >= 0 ? currentReportIndex : 0}
+            onPrevReport={() => {
+              if (currentReportIndex > 0) {
+                setSelectedStudent(filteredCandidates[currentReportIndex - 1]);
+              }
+            }}
+            onNextReport={() => {
+              if (currentReportIndex >= 0 && currentReportIndex < filteredCandidates.length - 1) {
+                setSelectedStudent(filteredCandidates[currentReportIndex + 1]);
+              }
+            }}
+            onClose={() => setSelectedStudent(null)}
+            onUpdateStudent={(updated) => {
+              setData(prev => prev.map(s => 
+                getSubmissionDocId(s) === getSubmissionDocId(updated)
+                  ? updated 
+                  : s
+              ));
+              setSelectedStudent(updated);
+            }}
+            onUploadFinal={(s) => {
+              setSelectedStudent(null);
+              onUploadFinal(s);
+            }}
+            isDarkMode={isDarkMode}
+            toggleDarkMode={toggleDarkMode}
+          />
+        );
+      })()}
     </div>
   );
 }

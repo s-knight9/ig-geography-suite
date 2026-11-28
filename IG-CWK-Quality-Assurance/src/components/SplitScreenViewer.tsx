@@ -16,9 +16,10 @@ import {
   X,
   Sparkles,
   BookOpen,
-  Info
+  Info,
+  AlertTriangle
 } from 'lucide-react';
-import { StudentSubmission, uploadSubmissionPdf, addOrUpdateSubmission } from '../db';
+import { StudentSubmission, uploadSubmissionPdf, addOrUpdateSubmission, getSubmissionDocId } from '../db';
 import { EvaluationResult } from '../types';
 import { parseCandidateName } from '../nameParser';
 import { EditableFeedbackList } from './EditableFeedbackList';
@@ -27,9 +28,19 @@ import InteractiveCourseworkPdfViewer, {
   MarginBadgeItem,
   PdfJumpRequest,
 } from './InteractiveCourseworkPdfViewer';
+import { HeaderReportNav, FloatingSideReportArrows } from './ReportNavigationControls';
+import {
+  WordLimitOvershootBanner,
+  ParsedDocumentOvershootPreview,
+  readWordLimitPreference,
+  writeWordLimitPreference,
+  clampWordLimit,
+} from './WordLimitOvershootBanner';
+import type { PdfWordCountAnalysis } from '../utils/pdfWordCountAnalyzer';
 import { downloadFeedbackPDF } from '../pdfReport';
 import { CwkFeedbackItem, getDraftGradeAndBand, normalizeEvaluationResult } from '../utils/ragStyles';
 import { DEFAULT_INCOMPLETE_EBI_NOTICE } from '../utils/cwkGradingRules';
+import { resolveWarningWordLimit } from '../utils/wordCountParser';
 import type { ResolvedPdfLocation } from '../utils/pdfCoordinateResolver';
 import {
   readIncludeMarginTagsPreference,
@@ -40,6 +51,10 @@ interface SplitScreenViewerProps {
   student?: StudentSubmission;
   candidate?: StudentSubmission;
   initialStage?: 'Draft' | 'Final' | 'Compare';
+  reportList?: StudentSubmission[];
+  currentReportIndex?: number;
+  onNextReport?: () => void;
+  onPrevReport?: () => void;
   onClose: () => void;
   onUpdateStudent?: (updated: StudentSubmission) => void;
   onUploadFinal?: (student: StudentSubmission) => void;
@@ -51,6 +66,10 @@ export default function SplitScreenViewer({
   student: initialStudentProp,
   candidate: initialCandidateProp,
   initialStage = 'Draft',
+  reportList,
+  currentReportIndex,
+  onNextReport,
+  onPrevReport,
   onClose,
   onUpdateStudent,
   onUploadFinal,
@@ -61,6 +80,19 @@ export default function SplitScreenViewer({
   const [student, setStudent] = useState<StudentSubmission>(initialStudent);
   const studentRef = useRef<StudentSubmission>(initialStudent);
   studentRef.current = student;
+
+  const [wordLimit, setWordLimit] = useState<number>(readWordLimitPreference);
+  const [pdfWordAnalysis, setPdfWordAnalysis] = useState<PdfWordCountAnalysis | null>(null);
+  const [showWordBreakdown, setShowWordBreakdown] = useState(false);
+  const [showOvershootTextPreview, setShowOvershootTextPreview] = useState(false);
+  const [isNavigatingReport, setIsNavigatingReport] = useState(false);
+  const [navAutoSaveStatus, setNavAutoSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const navSavedTimerRef = useRef<number | null>(null);
+
+  const handleWordLimitChange = React.useCallback((nextLimit: number) => {
+    const saved = writeWordLimitPreference(nextLimit);
+    setWordLimit(saved);
+  }, []);
 
   React.useEffect(() => {
     if (initialCandidateProp || initialStudentProp) {
@@ -75,6 +107,23 @@ export default function SplitScreenViewer({
       }
       setStudent(next);
       studentRef.current = next;
+      if (!isSameStudent) {
+        setJumpRequest(null);
+        setReplaceSuccess(false);
+        setPdfWordAnalysis(null);
+        setShowWordBreakdown(false);
+        setShowOvershootTextPreview(false);
+        setActiveStage((prevStage) => {
+          if (prevStage === 'Compare' && (next.comparativeEvaluation || (next.draftEvaluation && next.finalEvaluation))) {
+            return 'Compare';
+          }
+          if (prevStage === 'Final' && next.finalEvaluation) return 'Final';
+          if (prevStage === 'Draft' && next.draftEvaluation) return 'Draft';
+          if (next.draftEvaluation) return 'Draft';
+          if (next.finalEvaluation) return 'Final';
+          return prevStage;
+        });
+      }
     }
   }, [initialCandidateProp, initialStudentProp]);
 
@@ -313,11 +362,155 @@ export default function SplitScreenViewer({
       if (summarySavedBadgeTimerRef.current !== null) {
         window.clearTimeout(summarySavedBadgeTimerRef.current);
       }
+      if (navSavedTimerRef.current !== null) {
+        window.clearTimeout(navSavedTimerRef.current);
+      }
       if (hasPendingSummarySaveRef.current) {
         void flushPendingExecutiveSummarySave();
       }
     };
   }, [flushPendingExecutiveSummarySave]);
+
+  const resolvedReportList = reportList && reportList.length > 0 ? reportList : [];
+  const resolvedReportIndex =
+    typeof currentReportIndex === 'number' && currentReportIndex >= 0
+      ? currentReportIndex
+      : resolvedReportList.findIndex((s) => getSubmissionDocId(s) === getSubmissionDocId(student));
+  const prevReportLabel =
+    resolvedReportIndex > 0
+      ? parseCandidateName(resolvedReportList[resolvedReportIndex - 1].candidateName).formattedName
+      : undefined;
+  const nextReportLabel =
+    resolvedReportIndex >= 0 && resolvedReportIndex < resolvedReportList.length - 1
+      ? parseCandidateName(resolvedReportList[resolvedReportIndex + 1].candidateName).formattedName
+      : undefined;
+
+  const autoSaveCurrentDraft = React.useCallback(async () => {
+    if (summarySaveTimerRef.current !== null) {
+      window.clearTimeout(summarySaveTimerRef.current);
+      summarySaveTimerRef.current = null;
+    }
+    hasPendingSummarySaveRef.current = false;
+
+    const cur = studentRef.current;
+    const isFinalStage = activeStage === 'Final';
+    const rawEval = isFinalStage ? cur.finalEvaluation : cur.draftEvaluation;
+    const existingScores = isFinalStage ? cur.finalTeacherScores : cur.draftTeacherScores;
+
+    let mergedTeacherScores = existingScores;
+    if (rawEval?.scores && (!existingScores || Object.keys(existingScores).length === 0)) {
+      mergedTeacherScores = {
+        ao1_knowledge: rawEval.scores.ao1_knowledge?.score ?? 0,
+        ao2_observation: rawEval.scores.ao2_observation?.score ?? 0,
+        ao2_organisation: rawEval.scores.ao2_organisation?.score ?? 0,
+        ao2_analysis: rawEval.scores.ao2_analysis?.score ?? 0,
+        ao3_conclusion: rawEval.scores.ao3_conclusion?.score ?? 0,
+      };
+    }
+
+    const snapshot: StudentSubmission = {
+      ...cur,
+      ...(mergedTeacherScores
+        ? isFinalStage
+          ? { finalTeacherScores: mergedTeacherScores }
+          : { draftTeacherScores: mergedTeacherScores }
+        : {}),
+      updatedAt: new Date().toISOString(),
+    };
+
+    studentRef.current = snapshot;
+    setStudent(snapshot);
+    if (onUpdateStudent) onUpdateStudent(snapshot);
+    try {
+      await addOrUpdateSubmission(snapshot);
+    } catch (err) {
+      console.error('Auto-save draft error before report navigation:', err);
+    }
+  }, [activeStage, onUpdateStudent]);
+
+  const handleNavigateReport = React.useCallback(
+    async (direction: 'prev' | 'next') => {
+      if (isNavigatingReport) return;
+      if (direction === 'prev' && (!onPrevReport || resolvedReportIndex <= 0)) return;
+      if (
+        direction === 'next' &&
+        (!onNextReport || resolvedReportIndex < 0 || resolvedReportIndex >= resolvedReportList.length - 1)
+      ) {
+        return;
+      }
+
+      setIsNavigatingReport(true);
+      setNavAutoSaveStatus('saving');
+      try {
+        await autoSaveCurrentDraft();
+        setNavAutoSaveStatus('saved');
+        if (navSavedTimerRef.current !== null) {
+          window.clearTimeout(navSavedTimerRef.current);
+        }
+        navSavedTimerRef.current = window.setTimeout(() => {
+          setNavAutoSaveStatus('idle');
+        }, 1500);
+
+        if (direction === 'prev') {
+          onPrevReport?.();
+        } else {
+          onNextReport?.();
+        }
+      } finally {
+        setIsNavigatingReport(false);
+      }
+    },
+    [
+      isNavigatingReport,
+      onPrevReport,
+      onNextReport,
+      resolvedReportIndex,
+      resolvedReportList.length,
+      autoSaveCurrentDraft,
+    ]
+  );
+
+  React.useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.altKey || resolvedReportList.length <= 1) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        void handleNavigateReport('prev');
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        void handleNavigateReport('next');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [resolvedReportList.length, handleNavigateReport]);
+
+  const effectiveWordCount =
+    pdfWordAnalysis?.wordCountResult.evaluated_payload ??
+    activeEvaluation?.word_counts?.evaluated_payload ??
+    0;
+  const effectiveWarningLimit =
+    pdfWordAnalysis?.wordCountResult.warningWordLimit ??
+    resolveWarningWordLimit(wordLimit);
+  const effectiveBreakdown =
+    pdfWordAnalysis?.wordCountResult.breakdown ??
+    activeEvaluation?.word_counts?.breakdown;
+  const effectiveWarningPage =
+    pdfWordAnalysis?.wordCountResult.warningZone.page ?? null;
+  const effectiveOvershootPage =
+    pdfWordAnalysis?.wordCountResult.overshoot.page ??
+    activeEvaluation?.word_counts?.overshoot_page ??
+    null;
+  const isWordLimitWarningZone =
+    activeStage !== 'Compare' &&
+    effectiveWordCount > effectiveWarningLimit &&
+    effectiveWordCount <= wordLimit;
+  const isWordLimitOvershoot = activeStage !== 'Compare' && effectiveWordCount > wordLimit;
+  const showWordAlertBanner = activeStage !== 'Compare' && effectiveWordCount > effectiveWarningLimit;
 
   const queueExecutiveSummaryPersist = (updatedStudent: StudentSubmission) => {
     studentRef.current = updatedStudent;
@@ -461,8 +654,22 @@ export default function SplitScreenViewer({
 
   return (
     <div className={`fixed inset-0 z-50 flex flex-col bg-[#f8f9fc] dark:bg-slate-900 font-sans transition-colors print:static print:inset-auto print:h-auto print:overflow-visible print:block print:bg-white ${isDarkMode ? 'dark' : ''}`}>
+      {/* Fixed Side Report Navigation Arrows */}
+      {resolvedReportList.length > 1 && onPrevReport && onNextReport && (
+        <FloatingSideReportArrows
+          currentIndex={resolvedReportIndex}
+          totalReports={resolvedReportList.length}
+          prevLabel={prevReportLabel}
+          nextLabel={nextReportLabel}
+          onPrevReport={() => void handleNavigateReport('prev')}
+          onNextReport={() => void handleNavigateReport('next')}
+          isNavigating={isNavigatingReport}
+          autoSaveStatus={navAutoSaveStatus}
+        />
+      )}
+
       {/* Top Header */}
-      <header className="print:hidden h-18 px-6 bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between shrink-0 shadow-xs z-20">
+      <header className="print:hidden h-18 px-6 bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between gap-3 shrink-0 shadow-xs z-20">
         {/* Left: Back & Candidate Details */}
         <div className="flex items-center gap-4">
           <button 
@@ -542,8 +749,21 @@ export default function SplitScreenViewer({
           )}
         </div>
 
-        {/* Right: View Mode Toggle & Actions */}
+        {/* Right: Report Nav, View Mode Toggle & Actions */}
         <div className="flex items-center gap-3">
+          {resolvedReportList.length > 1 && onPrevReport && onNextReport && (
+            <HeaderReportNav
+              currentIndex={resolvedReportIndex}
+              totalReports={resolvedReportList.length}
+              prevLabel={prevReportLabel}
+              nextLabel={nextReportLabel}
+              onPrevReport={() => void handleNavigateReport('prev')}
+              onNextReport={() => void handleNavigateReport('next')}
+              isNavigating={isNavigatingReport}
+              autoSaveStatus={navAutoSaveStatus}
+            />
+          )}
+
           {/* View Mode Segmented Control */}
           <div className="flex items-center bg-slate-100 dark:bg-slate-900 p-1 rounded-xl border border-slate-200 dark:border-slate-700">
             <button
@@ -710,6 +930,9 @@ export default function SplitScreenViewer({
                   onToggleIncludeMarginTagsOnPrint={handleToggleIncludeMarginTagsOnPrint}
                   onUpdateItemLocation={handleUpdateItemLocation}
                   onResolvedLocations={handleResolvedLocations}
+                  wordLimit={wordLimit}
+                  onWordLimitChange={handleWordLimitChange}
+                  onWordCountComputed={setPdfWordAnalysis}
                 />
               ) : (
                 <div className="w-full h-full flex flex-col items-center justify-center p-8 text-center bg-slate-50 dark:bg-slate-800/40">
@@ -752,6 +975,60 @@ export default function SplitScreenViewer({
               viewMode === 'split' ? 'w-1/2' : 'w-full max-w-5xl mx-auto'
             }`}
           >
+            {showWordAlertBanner && (
+              <div className="-mx-6 lg:-mx-8 -mt-6 lg:-mt-8 mb-5 sticky top-0 z-30">
+                <WordLimitOvershootBanner
+                  totalWords={effectiveWordCount}
+                  wordLimit={wordLimit}
+                  warningWordLimit={effectiveWarningLimit}
+                  warningPage={effectiveWarningPage}
+                  overshootPage={effectiveOvershootPage}
+                  onWordLimitChange={handleWordLimitChange}
+                  onJumpToWarning={
+                    pdfWordAnalysis?.warningOverlay
+                      ? () => {
+                          if (viewMode === 'report') setViewMode('split');
+                          setJumpRequest({
+                            itemId: 'warning-amber-start',
+                            page: pdfWordAnalysis.warningOverlay!.page,
+                            yPercent: pdfWordAnalysis.warningOverlay!.yPercent,
+                            timestamp: Date.now(),
+                          });
+                        }
+                      : undefined
+                  }
+                  onJumpToCutoff={
+                    pdfWordAnalysis?.overshootOverlay
+                      ? () => {
+                          if (viewMode === 'report') setViewMode('split');
+                          setJumpRequest({
+                            itemId: 'overshoot-cutoff',
+                            page: pdfWordAnalysis.overshootOverlay!.page,
+                            yPercent: pdfWordAnalysis.overshootOverlay!.yPercent,
+                            timestamp: Date.now(),
+                          });
+                        }
+                      : undefined
+                  }
+                  onToggleTextPreview={
+                    pdfWordAnalysis
+                      ? () => setShowOvershootTextPreview((v) => !v)
+                      : undefined
+                  }
+                  isTextPreviewOpen={showOvershootTextPreview}
+                  sticky={false}
+                />
+              </div>
+            )}
+
+            {showOvershootTextPreview && pdfWordAnalysis && (
+              <div className="mb-5 print:hidden">
+                <ParsedDocumentOvershootPreview
+                  wordCountResult={pdfWordAnalysis.wordCountResult}
+                  onWordLimitChange={handleWordLimitChange}
+                />
+              </div>
+            )}
             {activeStage === 'Compare' && student.comparativeEvaluation ? (
               /* Comparative Evaluation View */
               <div className="space-y-6 pb-20">
@@ -867,7 +1144,7 @@ export default function SplitScreenViewer({
                       </span>
                       <div className="flex items-baseline gap-1.5">
                         <span className="text-2xl font-black text-slate-900 leading-none">
-                          {activeEvaluation.word_counts?.evaluated_payload || 0}
+                          {effectiveWordCount}
                         </span>
                         <span className="text-[10px] font-bold text-slate-400 uppercase">Words</span>
                       </div>
@@ -917,18 +1194,124 @@ export default function SplitScreenViewer({
                     </div>
                   </div>
 
-                  <div className="bg-slate-50 dark:bg-slate-700/40 rounded-xl p-4 border border-slate-200 dark:border-slate-700">
-                    <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-1">
-                      Word Count
-                    </span>
-                    <div className="flex items-baseline gap-1">
-                      <span className="text-2xl font-black text-slate-800 dark:text-slate-200">
-                        {activeEvaluation.word_counts?.evaluated_payload || 0}
+                  <div
+                    className={`rounded-xl p-4 border transition-colors ${
+                      isWordLimitOvershoot
+                        ? 'bg-red-100/80 dark:bg-red-950/40 border-red-300 dark:border-red-800'
+                        : isWordLimitWarningZone
+                          ? 'bg-amber-100/80 dark:bg-amber-950/35 border-amber-300 dark:border-amber-700'
+                          : 'bg-slate-50 dark:bg-slate-700/40 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1 mb-1">
+                      <span
+                        className={`text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 ${
+                          isWordLimitOvershoot
+                            ? 'text-red-600 dark:text-red-400'
+                            : isWordLimitWarningZone
+                              ? 'text-amber-700 dark:text-amber-300'
+                              : 'text-slate-400'
+                        }`}
+                      >
+                        {(isWordLimitOvershoot || isWordLimitWarningZone) && <AlertTriangle className="w-3 h-3" />}
+                        Word Count
                       </span>
-                      <span className="text-xs font-bold text-slate-400 uppercase">Words</span>
+                      <button
+                        type="button"
+                        onClick={() => setShowWordBreakdown((v) => !v)}
+                        className="text-[10px] font-bold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                      >
+                        {showWordBreakdown ? 'Hide rules' : 'Syllabus rules'}
+                      </button>
+                    </div>
+                    <div className="flex items-baseline gap-1">
+                      <span
+                        className={`text-2xl font-black ${
+                          isWordLimitOvershoot
+                            ? 'text-red-600 dark:text-red-400'
+                            : isWordLimitWarningZone
+                              ? 'text-amber-700 dark:text-amber-300'
+                              : 'text-slate-800 dark:text-slate-200'
+                        }`}
+                      >
+                        {effectiveWordCount}
+                      </span>
+                      <span className="text-xs font-bold text-slate-400">
+                        / {wordLimit}
+                      </span>
                     </div>
                   </div>
                 </div>
+
+                {showWordBreakdown && (
+                  <div className="print:hidden rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-900/50 p-4 text-xs space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-700">
+                      <span className="font-black uppercase tracking-wider text-[11px] text-slate-700 dark:text-slate-200">
+                        IGCSE Geography Strict Word Count Breakdown
+                      </span>
+                      <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                        <span>Word Limit:</span>
+                        <input
+                          type="number"
+                          min={100}
+                          max={10000}
+                          step={50}
+                          value={wordLimit}
+                          onChange={(e) => {
+                            const parsed = Number(e.target.value);
+                            if (Number.isFinite(parsed) && parsed >= 100) {
+                              handleWordLimitChange(clampWordLimit(parsed));
+                            }
+                          }}
+                          className="w-20 px-2 py-0.5 rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs font-black text-slate-800 dark:text-slate-100 outline-none"
+                        />
+                      </label>
+                    </div>
+                    {effectiveBreakdown ? (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                        <div className="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                          <span className="text-slate-400 block">Body Prose (+)</span>
+                          <span className="font-black text-emerald-600 dark:text-emerald-400">{effectiveBreakdown.bodyWords}</span>
+                        </div>
+                        <div className="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                          <span className="text-slate-400 block">Annotations &ge;10w (+)</span>
+                          <span className="font-black text-emerald-600 dark:text-emerald-400">{effectiveBreakdown.includedAnnotationWords}</span>
+                        </div>
+                        <div className="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                          <span className="text-slate-400 block">Short Ann. &lt;10w (-)</span>
+                          <span className="font-black text-slate-500">{effectiveBreakdown.excludedShortAnnotationWords}</span>
+                        </div>
+                        <div className="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                          <span className="text-slate-400 block">Headings / Titles (-)</span>
+                          <span className="font-black text-slate-500">
+                            {effectiveBreakdown.excludedHeadingWords + effectiveBreakdown.excludedFigureTitleWords}
+                          </span>
+                        </div>
+                        <div className="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                          <span className="text-slate-400 block">Data Tables (-)</span>
+                          <span className="font-black text-slate-500">{effectiveBreakdown.excludedTableWords}</span>
+                        </div>
+                        <div className="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                          <span className="text-slate-400 block">References / Biblio (-)</span>
+                          <span className="font-black text-slate-500">{effectiveBreakdown.excludedReferenceWords}</span>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Includes body paragraphs and annotations &ge; 10 words. Excludes headings, figure/graph titles, tables, references/bibliography, and annotations &lt; 10 words.
+                      </p>
+                    )}
+                    {pdfWordAnalysis && (
+                      <button
+                        type="button"
+                        onClick={() => setShowOvershootTextPreview((v) => !v)}
+                        className="text-[11px] font-bold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                      >
+                        {showOvershootTextPreview ? 'Hide parsed document audit' : 'Inspect parsed document & stop break'}
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 {/* Moderator Executive Summary */}
                 <div

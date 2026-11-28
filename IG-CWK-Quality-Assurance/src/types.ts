@@ -61,6 +61,23 @@ export interface EvaluationResult {
     evaluated_payload: number;
     excluded_ancillaries: number;
     raw_file_extract: number;
+    word_limit?: number;
+    warning_word_limit?: number;
+    is_in_warning_zone?: boolean;
+    is_overshoot?: boolean;
+    overshoot_by?: number;
+    overshoot_page?: number;
+    cutoff_anchor_quote?: string;
+    breakdown?: {
+      bodyWords: number;
+      includedAnnotationWords: number;
+      excludedShortAnnotationWords: number;
+      excludedHeadingWords: number;
+      excludedFigureTitleWords: number;
+      excludedTableWords: number;
+      excludedReferenceWords: number;
+      excludedMetaWords: number;
+    };
   };
   moderator_executive_summary: string;
   section_completeness?: SectionCompletenessMap;

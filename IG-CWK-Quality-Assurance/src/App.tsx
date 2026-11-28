@@ -8,7 +8,7 @@ import LoadingView from './components/LoadingView';
 import DirectoryView from './components/DirectoryView';
 import ClassBatchResults from './components/ClassBatchResults';
 import CandidateSplitViewer from './components/CandidateSplitViewer'; // NEW: Import the split viewer
-import { StudentSubmission } from './db';
+import { StudentSubmission, getSubmissionDocId } from './db';
 import { normalizeEvaluationResult } from './utils/ragStyles';
 
 export default function App({
@@ -43,6 +43,9 @@ export default function App({
   const [savedSubmission, setSavedSubmission] = useState<StudentSubmission | null>(null);
   const [activeStudent, setActiveStudent] = useState<StudentSubmission | null>(null); // NEW: Tracks student for split viewer
   const [activeViewerStage, setActiveViewerStage] = useState<'Draft' | 'Final' | 'Compare'>('Draft');
+  const [directoryReports, setDirectoryReports] = useState<StudentSubmission[]>([]);
+  const [activeReportIndex, setActiveReportIndex] = useState<number>(-1);
+  const [lastEvaluatedText, setLastEvaluatedText] = useState<string>('');
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
   const [uploadedStage, setUploadedStage] = useState<'Draft' | 'Final'>('Draft');
   const [compareNames, setCompareNames] = useState<{ cwk1: string, cwk2: string } | null>(null);
@@ -57,6 +60,7 @@ export default function App({
     classInfo?: { className: string; assignmentName: string }
   ) => {
     setCandidateName(title);
+    setLastEvaluatedText(text && !text.startsWith('data:') ? text : '');
     setAppState('moderating');
     setCompareNames(null);
     setCompareFiles(null);
@@ -200,12 +204,31 @@ export default function App({
     }
   };
 
+  const handleNextReport = () => {
+    if (activeReportIndex >= 0 && activeReportIndex < directoryReports.length - 1) {
+      const nextIndex = activeReportIndex + 1;
+      setActiveReportIndex(nextIndex);
+      setActiveStudent(directoryReports[nextIndex]);
+    }
+  };
+
+  const handlePrevReport = () => {
+    if (activeReportIndex > 0) {
+      const prevIndex = activeReportIndex - 1;
+      setActiveReportIndex(prevIndex);
+      setActiveStudent(directoryReports[prevIndex]);
+    }
+  };
+
   const handleNewModeration = () => {
     setEvaluation(null);
     setCandidateName("");
     setPrefilledStudent(null);
     setSavedSubmission(null);
     setActiveStudent(null);
+    setDirectoryReports([]);
+    setActiveReportIndex(-1);
+    setLastEvaluatedText('');
     setUploadedFile(null);
     setUploadedStage('Draft');
     setAppState('upload');
@@ -256,7 +279,11 @@ export default function App({
         setSavedSubmission(null);
         setAppState('upload');
       }}
-      onOpenSplitViewer={(student: StudentSubmission, stage?: 'Draft' | 'Final' | 'Compare') => {
+      onOpenSplitViewer={(student: StudentSubmission, stage?: 'Draft' | 'Final' | 'Compare', reportList?: StudentSubmission[]) => {
+        const list = reportList && reportList.length > 0 ? reportList : [student];
+        const idx = list.findIndex((s) => getSubmissionDocId(s) === getSubmissionDocId(student));
+        setDirectoryReports(list);
+        setActiveReportIndex(idx >= 0 ? idx : 0);
         setActiveStudent(student);
         setActiveViewerStage(stage || 'Draft');
         setAppState('splitViewer');
@@ -269,12 +296,22 @@ export default function App({
     return <CandidateSplitViewer
       candidate={activeStudent}
       initialStage={activeViewerStage}
+      reportList={directoryReports}
+      currentReportIndex={activeReportIndex}
+      onNextReport={handleNextReport}
+      onPrevReport={handlePrevReport}
       onClose={() => {
         setActiveStudent(null);
+        setDirectoryReports([]);
+        setActiveReportIndex(-1);
         setAppState('directory');
       }}
       onUpdateStudent={(updated) => {
         setActiveStudent(updated);
+        const updatedId = getSubmissionDocId(updated);
+        setDirectoryReports((prev) =>
+          prev.map((item) => (getSubmissionDocId(item) === updatedId ? updated : item))
+        );
       }}
       onUploadFinal={(student: StudentSubmission) => {
         setPrefilledStudent(student);
@@ -304,6 +341,7 @@ export default function App({
     return <ModerationResults
       evaluation={evaluation}
       candidateName={candidateName}
+      documentText={lastEvaluatedText}
       uploadedFile={uploadedFile}
       uploadedStage={uploadedStage}
       isDarkMode={isDarkMode}

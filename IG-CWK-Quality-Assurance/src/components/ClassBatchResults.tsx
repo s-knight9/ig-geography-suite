@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { ClassMember } from './ClassBatchTab';
 import ModerationResults from './ModerationResults';
 import { ChevronLeft, ChevronRight, Folder } from 'lucide-react';
 import ArchiveModal from './ArchiveModal';
+import { EvaluationResult } from '../types';
 
 interface ClassBatchResultsProps {
   results: ClassMember[];
@@ -12,21 +13,54 @@ interface ClassBatchResultsProps {
   onOpenDirectory: () => void;
 }
 
+const BATCH_AUTOSAVE_KEY = 'igqa_batch_draft_autosave';
+
 export default function ClassBatchResults({ results, isDarkMode, toggleDarkMode, onExit, onOpenDirectory }: ClassBatchResultsProps) {
   const [currentIndex, setCurrentIndex] = useState(0);
   const [isModalOpen, setIsModalOpen] = useState(false);
-
-  // We need to store each student's teacher marks when they cycle through them, 
-  // or we can just capture them right before "Archive Class Reports".
-  // Actually, since ModerationResults has its own local state for teacherMarks,
-  // we would lose them when cycling to next student.
-  // Wait, the prompt says: "Cycle through the generated reports. Add an 'Archive Class Reports' button at the end."
-  // To keep it simple, we can lift teacherMarks up, or just allow them to archive based on the AI scores by default, 
-  // or use state to save teacher marks for all students.
-  // Let's create a state map: id -> Record<string, number>
   const [teacherMarksMap, setTeacherMarksMap] = useState<Record<string, Record<string, number>>>({});
+  const [editedEvaluationsMap, setEditedEvaluationsMap] = useState<Record<string, EvaluationResult>>({});
+  const [autoSaveStatus, setAutoSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const latestDraftRef = useRef<{ marks: Record<string, number>; evalData: EvaluationResult } | null>(null);
+  const savedTimerRef = useRef<number | null>(null);
 
   const validResults = results.filter(r => r.status === 'DONE' && r.evaluation != null);
+
+  useEffect(() => {
+    return () => {
+      if (savedTimerRef.current !== null) {
+        window.clearTimeout(savedTimerRef.current);
+      }
+    };
+  }, []);
+
+  const persistBatchDraft = useCallback(
+    (studentId: string, marks: Record<string, number>, evalData: EvaluationResult) => {
+      setAutoSaveStatus('saving');
+      setTeacherMarksMap(prev => {
+        const nextMarks = { ...prev, [studentId]: marks };
+        setEditedEvaluationsMap(prevEvals => {
+          const nextEvals = { ...prevEvals, [studentId]: evalData };
+          try {
+            window.localStorage.setItem(
+              BATCH_AUTOSAVE_KEY,
+              JSON.stringify({ teacherMarksMap: nextMarks, updatedAt: new Date().toISOString() })
+            );
+          } catch {
+            // ignore storage errors
+          }
+          return nextEvals;
+        });
+        return nextMarks;
+      });
+      setAutoSaveStatus('saved');
+      if (savedTimerRef.current !== null) {
+        window.clearTimeout(savedTimerRef.current);
+      }
+      savedTimerRef.current = window.setTimeout(() => setAutoSaveStatus('idle'), 1500);
+    },
+    []
+  );
   
   if (validResults.length === 0) {
     return (
@@ -38,25 +72,37 @@ export default function ClassBatchResults({ results, isDarkMode, toggleDarkMode,
   }
 
   const currentStudent = validResults[currentIndex];
-  // Reconstruct full name
-  const candidateName = `${currentStudent.surname}, ${currentStudent.forename}${currentStudent.preferredName ? ` (${currentStudent.preferredName})` : ''} - Draft`;
+  const formatMemberLabel = (m: ClassMember) =>
+    `${m.surname}, ${m.forename}${m.preferredName ? ` (${m.preferredName})` : ''}`;
+  const candidateName = `${formatMemberLabel(currentStudent)} - Draft`;
+  const activeEvaluation = editedEvaluationsMap[currentStudent.id] || currentStudent.evaluation;
 
-  const goNext = (marks: Record<string, number>) => {
-    setTeacherMarksMap(prev => ({ ...prev, [currentStudent.id]: marks }));
+  const autoSaveCurrentStudent = (explicitMarks?: Record<string, number>) => {
+    const marksToSave = explicitMarks || latestDraftRef.current?.marks || teacherMarksMap[currentStudent.id];
+    const evalToSave = latestDraftRef.current?.evalData || activeEvaluation;
+    if (marksToSave && evalToSave) {
+      persistBatchDraft(currentStudent.id, marksToSave, evalToSave);
+    }
+  };
+
+  const handleNextReport = (explicitMarks?: Record<string, number>) => {
+    autoSaveCurrentStudent(explicitMarks);
     if (currentIndex < validResults.length - 1) {
+      latestDraftRef.current = null;
       setCurrentIndex(prev => prev + 1);
     }
   };
 
-  const goPrev = (marks: Record<string, number>) => {
-    setTeacherMarksMap(prev => ({ ...prev, [currentStudent.id]: marks }));
+  const handlePrevReport = (explicitMarks?: Record<string, number>) => {
+    autoSaveCurrentStudent(explicitMarks);
     if (currentIndex > 0) {
+      latestDraftRef.current = null;
       setCurrentIndex(prev => prev - 1);
     }
   };
 
   const handleArchiveClick = (marks: Record<string, number>) => {
-    setTeacherMarksMap(prev => ({ ...prev, [currentStudent.id]: marks }));
+    autoSaveCurrentStudent(marks);
     setIsModalOpen(true);
   };
 
@@ -64,7 +110,7 @@ export default function ClassBatchResults({ results, isDarkMode, toggleDarkMode,
     <div className="flex items-center gap-4 w-full bg-slate-100 dark:bg-slate-800 p-4 rounded-xl border border-slate-200 dark:border-slate-700 isolate relative">
       <div className="absolute top-[-10px] left-4 bg-blue-500 text-white text-[10px] font-bold px-2 py-0.5 rounded uppercase tracking-wider">Batch Workflow</div>
       <button 
-        onClick={() => goPrev(teacherMarks)} 
+        onClick={() => handlePrevReport(teacherMarks)} 
         disabled={currentIndex === 0}
         className="flex items-center gap-1 font-bold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 uppercase tracking-widest text-xs px-4 py-2 disabled:opacity-30 disabled:cursor-not-allowed"
       >
@@ -76,7 +122,7 @@ export default function ClassBatchResults({ results, isDarkMode, toggleDarkMode,
       </div>
 
       <button 
-        onClick={() => goNext(teacherMarks)} 
+        onClick={() => handleNextReport(teacherMarks)} 
         disabled={currentIndex === validResults.length - 1}
         className="flex items-center gap-1 font-bold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 uppercase tracking-widest text-xs px-4 py-2 disabled:opacity-30 disabled:cursor-not-allowed"
       >
@@ -98,8 +144,25 @@ export default function ClassBatchResults({ results, isDarkMode, toggleDarkMode,
     <>
       <ModerationResults
         key={currentStudent.id}
-        evaluation={currentStudent.evaluation}
+        evaluation={activeEvaluation}
         candidateName={candidateName}
+        documentText={currentStudent.fileContent}
+        uploadedFile={currentStudent.file}
+        initialTeacherMarks={teacherMarksMap[currentStudent.id]}
+        onDraftChange={(marks, updatedEval) => {
+          latestDraftRef.current = { marks, evalData: updatedEval };
+          setTeacherMarksMap(prev => ({ ...prev, [currentStudent.id]: marks }));
+          setEditedEvaluationsMap(prev => ({ ...prev, [currentStudent.id]: updatedEval }));
+        }}
+        reportNav={{
+          currentIndex,
+          totalReports: validResults.length,
+          prevLabel: currentIndex > 0 ? formatMemberLabel(validResults[currentIndex - 1]) : undefined,
+          nextLabel: currentIndex < validResults.length - 1 ? formatMemberLabel(validResults[currentIndex + 1]) : undefined,
+          onPrevReport: () => handlePrevReport(),
+          onNextReport: () => handleNextReport(),
+          autoSaveStatus,
+        }}
         uploadedStage="Draft"
         isDarkMode={isDarkMode}
         toggleDarkMode={toggleDarkMode}
@@ -124,7 +187,7 @@ export default function ClassBatchResults({ results, isDarkMode, toggleDarkMode,
 
           for (const student of validResults) {
             const finalMarks = teacherMarksMap[student.id] || {};
-            const evalPayload = student.evaluation;
+            const evalPayload = editedEvaluationsMap[student.id] || student.evaluation;
             const rawName = `${student.surname}, ${student.forename}${student.preferredName ? ` (${student.preferredName})` : ''}`;
 
             // 1. Look up existing record

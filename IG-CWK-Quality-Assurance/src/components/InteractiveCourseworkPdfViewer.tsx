@@ -32,6 +32,15 @@ import {
   readIncludeMarginTagsPreference,
   writeIncludeMarginTagsPreference,
 } from '../utils/annotatedPdfExporter';
+import { DEFAULT_IGCSE_WORD_LIMIT, resolveWarningWordLimit } from '../utils/wordCountParser';
+import {
+  extractPositionedLinesFromPdf,
+  computePdfWordCountAnalysis,
+  ExtractedPdfLinesPayload,
+  PdfOvershootOverlay,
+  PdfWordCountAnalysis,
+} from '../utils/pdfWordCountAnalyzer';
+import { WordLimitOvershootBanner, clampWordLimit } from './WordLimitOvershootBanner';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorker;
 
@@ -61,6 +70,9 @@ interface InteractiveCourseworkPdfViewerProps {
   ) => void;
   onResolvedLocations?: (resolvedMap: Record<string, ResolvedPdfLocation>) => void;
   onSelectBadge?: (item: MarginBadgeItem) => void;
+  wordLimit?: number;
+  onWordLimitChange?: (limit: number) => void;
+  onWordCountComputed?: (analysis: PdfWordCountAnalysis) => void;
 }
 
 interface PdfPageRendererProps {
@@ -69,6 +81,10 @@ interface PdfPageRendererProps {
   targetWidth: number;
   pageBadges: MarginBadgeItem[];
   includeMarginTagsOnPrint: boolean;
+  warningOverlay: PdfOvershootOverlay | null;
+  overshootOverlay: PdfOvershootOverlay | null;
+  warningWordLimit: number;
+  wordLimit: number;
   draggingBadge: {
     id: string;
     page: number;
@@ -90,6 +106,10 @@ function PdfPageRenderer({
   targetWidth,
   pageBadges,
   includeMarginTagsOnPrint,
+  warningOverlay,
+  overshootOverlay,
+  warningWordLimit,
+  wordLimit,
   draggingBadge,
   highlightedItemId,
   hoveredItemId,
@@ -171,6 +191,26 @@ function PdfPageRenderer({
     ? pageBadges.find((b) => b.id === draggingBadge.id)
     : null;
 
+  const isThresholdPage = Boolean(overshootOverlay && pageNumber === overshootOverlay.page);
+  const isDisqualifiedPage = Boolean(overshootOverlay && pageNumber > overshootOverlay.page);
+
+  const hasAmberZoneOnPage = Boolean(
+    warningOverlay &&
+      pageNumber >= warningOverlay.page &&
+      (!overshootOverlay || pageNumber <= overshootOverlay.page)
+  );
+  const amberTopPercent = hasAmberZoneOnPage && warningOverlay
+    ? pageNumber === warningOverlay.page
+      ? warningOverlay.yPercent
+      : 0
+    : 0;
+  const amberBottomPercent = hasAmberZoneOnPage
+    ? overshootOverlay && pageNumber === overshootOverlay.page
+      ? overshootOverlay.yPercent
+      : 100
+    : 0;
+  const showAmberBand = hasAmberZoneOnPage && amberBottomPercent > amberTopPercent;
+
   return (
     <div
       ref={(el) => registerPageRef(pageNumber, el)}
@@ -183,9 +223,80 @@ function PdfPageRenderer({
     >
       <canvas
         ref={canvasRef}
-        className="block w-full h-full select-none"
+        className={`block w-full h-full select-none transition-all ${
+          isDisqualifiedPage ? 'opacity-50 blur-[1.5px] pointer-events-none' : ''
+        }`}
         style={{ width: `${size.width}px`, height: `${size.height}px` }}
       />
+
+      {/* Light Amber Warning Zone Shading (2,000–2,200 Words) */}
+      {showAmberBand && (
+        <>
+          <div
+            data-testid="pdf-amber-zone"
+            style={{
+              top: `${amberTopPercent}%`,
+              height: `${amberBottomPercent - amberTopPercent}%`,
+            }}
+            className="print:hidden absolute left-0 right-0 z-10 bg-amber-200/40 dark:bg-amber-400/20 pointer-events-none"
+          />
+          {warningOverlay && pageNumber === warningOverlay.page && (
+            <div
+              data-testid="pdf-amber-start-line"
+              style={{ top: `${warningOverlay.yPercent}%` }}
+              className="print:hidden absolute left-0 right-0 -translate-y-1/2 z-30 flex items-center justify-end pointer-events-none px-2 border-t-2 border-amber-500"
+            >
+              <span className="bg-amber-100/95 text-amber-950 border border-amber-400 px-2 py-0.5 rounded shadow-xs text-[10px] font-black uppercase tracking-wider">
+                ⚠️ {warningWordLimit.toLocaleString()}–{wordLimit.toLocaleString()} WORDS (TOLERANCE ZONE)
+              </span>
+            </div>
+          )}
+        </>
+      )}
+
+      {/* Word Limit Overshoot Visual Break & Light Red Disqualified Text Mask (> 2,200 Words) */}
+      {isThresholdPage && overshootOverlay && (
+        <>
+          {/* Light Red Disqualified Region Below Threshold */}
+          <div
+            data-testid="pdf-overshoot-disqualified-zone"
+            aria-disabled="true"
+            style={{ top: `${overshootOverlay.yPercent}%` }}
+            className="print:hidden absolute left-0 right-0 bottom-0 z-30 bg-red-200/60 dark:bg-red-900/55 backdrop-blur-[2px] border-t-2 border-red-500 select-none cursor-not-allowed flex items-start justify-center pt-7 pointer-events-auto"
+          >
+            <span className="px-3 py-1 rounded-full bg-red-100/95 dark:bg-red-950/90 border border-red-400 dark:border-red-700 text-red-800 dark:text-red-200 text-[10px] font-black uppercase tracking-widest shadow-xs">
+              DISQUALIFIED TEXT — BEYOND {wordLimit.toLocaleString()} WORD LIMIT
+            </span>
+          </div>
+
+          {/* Hard-Stop Ribbon Line */}
+          <div
+            data-testid="pdf-overshoot-stop-line"
+            style={{ top: `${overshootOverlay.yPercent}%` }}
+            className="print:hidden absolute left-0 right-0 -translate-y-1/2 z-40 flex items-center justify-center pointer-events-none px-2"
+          >
+            <div className="w-full bg-red-600 text-white px-3 py-1 rounded-md shadow-md border border-red-800 flex items-center justify-center">
+              <span className="text-[11px] font-black uppercase tracking-wider">
+                ⚠️ WORD LIMIT OVERSHOOT: STOP MARKING HERE.
+              </span>
+            </div>
+          </div>
+        </>
+      )}
+
+      {isDisqualifiedPage && (
+        <div
+          data-testid="pdf-overshoot-disqualified-page"
+          aria-disabled="true"
+          className="print:hidden absolute inset-0 z-30 bg-red-200/55 dark:bg-red-900/50 backdrop-blur-[1.5px] select-none cursor-not-allowed flex items-center justify-center p-4 pointer-events-auto"
+        >
+          <div className="px-4 py-2 rounded-xl bg-red-600/95 text-white border border-red-800 shadow-lg text-center">
+            <span className="text-xs font-black uppercase tracking-wider block">
+              ⚠️ DISQUALIFIED PAGE — BEYOND {wordLimit.toLocaleString()} WORD LIMIT (STOP MARKING)
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Coordinate Overlay Layer */}
       <div
@@ -216,13 +327,20 @@ function PdfPageRenderer({
           const style = RAG_STYLES[item.ragColor] || RAG_STYLES.amber;
           const isHighlighted = highlightedItemId === item.id;
           const isHovered = hoveredItemId === item.id && !isDragging;
+          const isPastWordLimit = Boolean(
+            overshootOverlay &&
+              (pageNumber > overshootOverlay.page ||
+                (pageNumber === overshootOverlay.page && yPercent > overshootOverlay.yPercent))
+          );
 
           return (
             <div
               key={item.id}
               data-margin-badge={item.code}
               data-rag-color={item.ragColor}
-              className={includeMarginTagsOnPrint ? 'print:block' : 'print:hidden'}
+              className={`${includeMarginTagsOnPrint ? 'print:block' : 'print:hidden'} ${
+                isPastWordLimit ? 'opacity-50' : ''
+              }`}
               style={{
                 position: 'absolute',
                 left: `${xPercent}%`,
@@ -242,7 +360,7 @@ function PdfPageRenderer({
                 onPointerCancel={onBadgePointerUp}
                 onMouseEnter={() => onSetHoveredItemId(item.id)}
                 onMouseLeave={() => onSetHoveredItemId(null)}
-                title={`${item.code} (Page ${pageNumber}) — Drag to reposition`}
+                title={`${item.code} (Page ${pageNumber})${isPastWordLimit ? ' (Past word limit)' : ''} — Drag to reposition`}
                 style={{
                   backgroundColor: style.badgeBg,
                   border: `1.5px solid ${style.badgeBorder}`,
@@ -317,6 +435,9 @@ export default function InteractiveCourseworkPdfViewer({
   onUpdateItemLocation,
   onResolvedLocations,
   onSelectBadge,
+  wordLimit,
+  onWordLimitChange,
+  onWordCountComputed,
 }: InteractiveCourseworkPdfViewerProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const pageRefs = useRef<Record<number, HTMLDivElement | null>>({});
@@ -333,9 +454,25 @@ export default function InteractiveCourseworkPdfViewer({
   const [error, setError] = useState<string | null>(null);
   const [isDownloadingPdf, setIsDownloadingPdf] = useState<boolean>(false);
   const [isPrintingPdf, setIsPrintingPdf] = useState<boolean>(false);
+  const [internalWordLimit, setInternalWordLimit] = useState<number>(DEFAULT_IGCSE_WORD_LIMIT);
+  const [extractedPdfLines, setExtractedPdfLines] = useState<ExtractedPdfLinesPayload | null>(null);
   const [internalIncludeMarginTags, setInternalIncludeMarginTags] = useState<boolean>(
     readIncludeMarginTagsPreference
   );
+
+  const effectiveWordLimit =
+    typeof wordLimit === 'number' && Number.isFinite(wordLimit) && wordLimit > 0
+      ? wordLimit
+      : internalWordLimit;
+
+  const handleWordLimitInput = (nextVal: number) => {
+    const clamped = clampWordLimit(nextVal);
+    if (onWordLimitChange) {
+      onWordLimitChange(clamped);
+    } else {
+      setInternalWordLimit(clamped);
+    }
+  };
 
   const isMarginTagsEnabled =
     includeMarginTagsOnPrint !== undefined ? includeMarginTagsOnPrint : internalIncludeMarginTags;
@@ -400,6 +537,7 @@ export default function InteractiveCourseworkPdfViewer({
       setPdfDoc(null);
       setNumPages(0);
       setCurrentPage(1);
+      setExtractedPdfLines(null);
 
       try {
         const buffer = await fetchCourseworkPdfBytes(pdfUrl);
@@ -477,6 +615,38 @@ export default function InteractiveCourseworkPdfViewer({
       cancelled = true;
     };
   }, [pdfDoc, pdfUrl, items, onResolvedLocations]);
+
+  // Extract positioned PDF lines once per loaded PDF for strict IGCSE word counting & overshoot overlay
+  useEffect(() => {
+    if (!pdfDoc) {
+      setExtractedPdfLines(null);
+      return;
+    }
+    let cancelled = false;
+    extractPositionedLinesFromPdf(pdfDoc)
+      .then((extracted) => {
+        if (!cancelled) {
+          setExtractedPdfLines(extracted);
+        }
+      })
+      .catch((err) => {
+        console.warn('PDF text extraction for word count warning:', err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pdfDoc]);
+
+  const pdfWordAnalysis = useMemo(
+    () => (extractedPdfLines ? computePdfWordCountAnalysis(extractedPdfLines, effectiveWordLimit) : null),
+    [extractedPdfLines, effectiveWordLimit]
+  );
+
+  useEffect(() => {
+    if (pdfWordAnalysis && onWordCountComputed) {
+      onWordCountComputed(pdfWordAnalysis);
+    }
+  }, [pdfWordAnalysis, onWordCountComputed]);
 
   const registerPageRef = useCallback((pageNum: number, el: HTMLDivElement | null) => {
     pageRefs.current[pageNum] = el;
@@ -825,6 +995,29 @@ export default function InteractiveCourseworkPdfViewer({
           >
             <RotateCcw className="w-3.5 h-3.5" />
           </button>
+
+          <label
+            className="hidden sm:inline-flex items-center gap-1 ml-2 pl-2 border-l border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-500 dark:text-slate-400"
+            title="Configurable IGCSE Word Limit Threshold"
+          >
+            <span>Limit:</span>
+            <input
+              type="number"
+              min={100}
+              max={10000}
+              step={50}
+              value={effectiveWordLimit}
+              onChange={(e) => {
+                const parsed = Number(e.target.value);
+                if (Number.isFinite(parsed) && parsed >= 100) {
+                  handleWordLimitInput(parsed);
+                }
+              }}
+              aria-label="Word limit threshold"
+              className="w-14 px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-600 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 font-black text-[11px] outline-none focus:border-blue-500"
+            />
+            <span>w</span>
+          </label>
         </div>
 
         {/* Download, Print & Margin Tags Print Toggle */}
@@ -905,6 +1098,39 @@ export default function InteractiveCourseworkPdfViewer({
         onScroll={handleScroll}
         className="flex-1 overflow-y-auto overflow-x-auto p-4 space-y-5 relative bg-slate-200/75 dark:bg-slate-900"
       >
+        {pdfWordAnalysis?.wordCountResult.warningZone.isInWarningZone && (
+          <div className="sticky top-0 z-40 -mx-4 -mt-4 mb-3">
+            <WordLimitOvershootBanner
+              totalWords={pdfWordAnalysis.wordCountResult.evaluated_payload}
+              wordLimit={effectiveWordLimit}
+              warningWordLimit={pdfWordAnalysis.wordCountResult.warningWordLimit}
+              warningPage={pdfWordAnalysis.wordCountResult.warningZone.page}
+              overshootPage={pdfWordAnalysis.wordCountResult.overshoot.page}
+              onWordLimitChange={handleWordLimitInput}
+              onJumpToWarning={
+                pdfWordAnalysis.warningOverlay
+                  ? () =>
+                      scrollToPage(
+                        pdfWordAnalysis.warningOverlay!.page,
+                        pdfWordAnalysis.warningOverlay!.yPercent
+                      )
+                  : undefined
+              }
+              onJumpToCutoff={
+                pdfWordAnalysis.overshootOverlay
+                  ? () =>
+                      scrollToPage(
+                        pdfWordAnalysis.overshootOverlay!.page,
+                        pdfWordAnalysis.overshootOverlay!.yPercent
+                      )
+                  : undefined
+              }
+              sticky={false}
+              compact={true}
+            />
+          </div>
+        )}
+
         {loading && (
           <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-slate-500 dark:text-slate-400">
             <Loader2 className="w-7 h-7 animate-spin text-blue-600 mb-2" />
@@ -944,6 +1170,13 @@ export default function InteractiveCourseworkPdfViewer({
               targetWidth={basePageWidth}
               pageBadges={badgesByPage[pageNum] || []}
               includeMarginTagsOnPrint={isMarginTagsEnabled}
+              warningOverlay={pdfWordAnalysis?.warningOverlay ?? null}
+              overshootOverlay={pdfWordAnalysis?.overshootOverlay ?? null}
+              warningWordLimit={
+                pdfWordAnalysis?.wordCountResult.warningWordLimit ??
+                resolveWarningWordLimit(effectiveWordLimit)
+              }
+              wordLimit={effectiveWordLimit}
               draggingBadge={draggingBadge}
               highlightedItemId={highlightedItemId}
               hoveredItemId={hoveredItemId}
