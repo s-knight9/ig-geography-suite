@@ -11,6 +11,7 @@ import {
   Download,
   Printer,
   Tag,
+  AlertTriangle,
   Loader2,
   AlertCircle,
   ExternalLink,
@@ -40,7 +41,12 @@ import {
   PdfOvershootOverlay,
   PdfWordCountAnalysis,
 } from '../utils/pdfWordCountAnalyzer';
-import { WordLimitOvershootBanner, clampWordLimit } from './WordLimitOvershootBanner';
+import {
+  WordLimitOvershootBanner,
+  clampWordLimit,
+  readWordCountWarningZonePreference,
+  writeWordCountWarningZonePreference,
+} from './WordLimitOvershootBanner';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorker;
 
@@ -73,6 +79,8 @@ interface InteractiveCourseworkPdfViewerProps {
   wordLimit?: number;
   onWordLimitChange?: (limit: number) => void;
   onWordCountComputed?: (analysis: PdfWordCountAnalysis) => void;
+  showWordCountWarningZone?: boolean;
+  onToggleWordCountWarningZone?: (enabled: boolean) => void;
 }
 
 interface PdfPageRendererProps {
@@ -438,6 +446,8 @@ export default function InteractiveCourseworkPdfViewer({
   wordLimit,
   onWordLimitChange,
   onWordCountComputed,
+  showWordCountWarningZone,
+  onToggleWordCountWarningZone,
 }: InteractiveCourseworkPdfViewerProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const pageRefs = useRef<Record<number, HTMLDivElement | null>>({});
@@ -458,6 +468,26 @@ export default function InteractiveCourseworkPdfViewer({
   const [extractedPdfLines, setExtractedPdfLines] = useState<ExtractedPdfLinesPayload | null>(null);
   const [internalIncludeMarginTags, setInternalIncludeMarginTags] = useState<boolean>(
     readIncludeMarginTagsPreference
+  );
+  const [internalShowWordCountWarningZone, setInternalShowWordCountWarningZone] = useState<boolean>(
+    readWordCountWarningZonePreference
+  );
+
+  const isWordCountWarningZoneEnabled =
+    showWordCountWarningZone !== undefined
+      ? showWordCountWarningZone
+      : internalShowWordCountWarningZone;
+
+  const handleToggleWordCountWarningZone = useCallback(
+    (checked: boolean) => {
+      if (onToggleWordCountWarningZone) {
+        onToggleWordCountWarningZone(checked);
+      } else {
+        setInternalShowWordCountWarningZone(checked);
+        writeWordCountWarningZonePreference(checked);
+      }
+    },
+    [onToggleWordCountWarningZone]
   );
 
   const effectiveWordLimit =
@@ -1089,6 +1119,29 @@ export default function InteractiveCourseworkPdfViewer({
           >
             <Tag className="w-3.5 h-3.5" />
           </button>
+          <button
+            type="button"
+            onClick={() => handleToggleWordCountWarningZone(!isWordCountWarningZoneEnabled)}
+            aria-pressed={isWordCountWarningZoneEnabled}
+            data-testid="toggle-word-count-warning-zone"
+            title={
+              isWordCountWarningZoneEnabled
+                ? 'Word Count Warning Zone (2,000–2,200+) Overlay (ON)'
+                : 'Word Count Warning Zone (2,000–2,200+) Overlay (OFF)'
+            }
+            aria-label={
+              isWordCountWarningZoneEnabled
+                ? 'Word Count Warning Zone (2,000–2,200+) Overlay (ON)'
+                : 'Word Count Warning Zone (2,000–2,200+) Overlay (OFF)'
+            }
+            className={`w-8 h-8 rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
+              isWordCountWarningZoneEnabled
+                ? 'bg-amber-50 dark:bg-amber-900/30 border-amber-500 dark:border-amber-500 text-amber-700 dark:text-amber-300 ring-1 ring-amber-500/20'
+                : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-700 hover:text-slate-700 dark:hover:text-slate-200'
+            }`}
+          >
+            <AlertTriangle className="w-3.5 h-3.5" />
+          </button>
         </div>
       </div>
 
@@ -1098,7 +1151,8 @@ export default function InteractiveCourseworkPdfViewer({
         onScroll={handleScroll}
         className="flex-1 overflow-y-auto overflow-x-auto p-4 space-y-5 relative bg-slate-200/75 dark:bg-slate-900"
       >
-        {pdfWordAnalysis?.wordCountResult.warningZone.isInWarningZone && (
+        {isWordCountWarningZoneEnabled &&
+          pdfWordAnalysis?.wordCountResult.warningZone.isInWarningZone && (
           <div className="sticky top-0 z-40 -mx-4 -mt-4 mb-3">
             <WordLimitOvershootBanner
               totalWords={pdfWordAnalysis.wordCountResult.evaluated_payload}
@@ -1170,8 +1224,16 @@ export default function InteractiveCourseworkPdfViewer({
               targetWidth={basePageWidth}
               pageBadges={badgesByPage[pageNum] || []}
               includeMarginTagsOnPrint={isMarginTagsEnabled}
-              warningOverlay={pdfWordAnalysis?.warningOverlay ?? null}
-              overshootOverlay={pdfWordAnalysis?.overshootOverlay ?? null}
+              warningOverlay={
+                isWordCountWarningZoneEnabled
+                  ? (pdfWordAnalysis?.warningOverlay ?? null)
+                  : null
+              }
+              overshootOverlay={
+                isWordCountWarningZoneEnabled
+                  ? (pdfWordAnalysis?.overshootOverlay ?? null)
+                  : null
+              }
               warningWordLimit={
                 pdfWordAnalysis?.wordCountResult.warningWordLimit ??
                 resolveWarningWordLimit(effectiveWordLimit)

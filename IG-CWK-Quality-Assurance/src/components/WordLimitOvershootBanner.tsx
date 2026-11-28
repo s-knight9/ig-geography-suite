@@ -8,6 +8,25 @@ import {
 import { AlertTriangle, Eye, EyeOff, ArrowDownCircle } from 'lucide-react';
 
 const WORD_LIMIT_STORAGE_KEY = 'igqa_cwk_max_word_limit_v2';
+const WARNING_ZONE_VISIBLE_STORAGE_KEY = 'igqa_cwk_show_word_count_warning_zone';
+
+export function readWordCountWarningZonePreference(): boolean {
+  try {
+    const raw = window.localStorage.getItem(WARNING_ZONE_VISIBLE_STORAGE_KEY);
+    if (raw === null) return true;
+    return raw !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+export function writeWordCountWarningZonePreference(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(WARNING_ZONE_VISIBLE_STORAGE_KEY, String(enabled));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 export function clampWordLimit(val: number): number {
   if (!Number.isFinite(val)) return DEFAULT_IGCSE_WORD_LIMIT;

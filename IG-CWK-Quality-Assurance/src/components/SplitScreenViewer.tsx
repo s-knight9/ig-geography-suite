@@ -35,6 +35,8 @@ import {
   readWordLimitPreference,
   writeWordLimitPreference,
   clampWordLimit,
+  readWordCountWarningZonePreference,
+  writeWordCountWarningZonePreference,
 } from './WordLimitOvershootBanner';
 import type { PdfWordCountAnalysis } from '../utils/pdfWordCountAnalyzer';
 import { downloadFeedbackPDF } from '../pdfReport';
@@ -142,6 +144,9 @@ export default function SplitScreenViewer({
   const [includeMarginTagsOnPrint, setIncludeMarginTagsOnPrint] = useState<boolean>(
     readIncludeMarginTagsPreference
   );
+  const [showWordCountWarningZone, setShowWordCountWarningZone] = useState<boolean>(
+    readWordCountWarningZonePreference
+  );
   const [summarySaveState, setSummarySaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
   const summaryTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const compareSummaryTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -152,6 +157,11 @@ export default function SplitScreenViewer({
   const handleToggleIncludeMarginTagsOnPrint = React.useCallback((checked: boolean) => {
     setIncludeMarginTagsOnPrint(checked);
     writeIncludeMarginTagsPreference(checked);
+  }, []);
+
+  const handleToggleWordCountWarningZone = React.useCallback((checked: boolean) => {
+    setShowWordCountWarningZone(checked);
+    writeWordCountWarningZonePreference(checked);
   }, []);
   const [expandedRubrics, setExpandedRubrics] = useState<Record<number, boolean>>({
     1: false,
@@ -933,6 +943,8 @@ export default function SplitScreenViewer({
                   wordLimit={wordLimit}
                   onWordLimitChange={handleWordLimitChange}
                   onWordCountComputed={setPdfWordAnalysis}
+                  showWordCountWarningZone={showWordCountWarningZone}
+                  onToggleWordCountWarningZone={handleToggleWordCountWarningZone}
                 />
               ) : (
                 <div className="w-full h-full flex flex-col items-center justify-center p-8 text-center bg-slate-50 dark:bg-slate-800/40">
@@ -975,7 +987,7 @@ export default function SplitScreenViewer({
               viewMode === 'split' ? 'w-1/2' : 'w-full max-w-5xl mx-auto'
             }`}
           >
-            {showWordAlertBanner && (
+            {showWordAlertBanner && showWordCountWarningZone && (
               <div className="-mx-6 lg:-mx-8 -mt-6 lg:-mt-8 mb-5 sticky top-0 z-30">
                 <WordLimitOvershootBanner
                   totalWords={effectiveWordCount}
