@@ -1,3 +1,37 @@
+import {
+  countGoogleDocsWords,
+  countGoogleDocsWordsInText,
+  tokenizeGoogleDocsWords,
+  normalizeGoogleDocsText,
+  getEffectiveBlockDecision,
+  computeCategoryBreakdown,
+  applyBlockClassificationsAndOverrides,
+  type WordCountBlockDecision,
+  type ExclusionReason,
+  type BlockClassificationEntry,
+  type StructuredPdfBlock,
+  type WordCountCategoryBreakdown,
+  type WordToken,
+  type CountableBlockInput,
+} from './googleDocsWordCounter';
+
+export {
+  countGoogleDocsWords,
+  countGoogleDocsWordsInText,
+  tokenizeGoogleDocsWords,
+  normalizeGoogleDocsText,
+  getEffectiveBlockDecision,
+  computeCategoryBreakdown,
+  applyBlockClassificationsAndOverrides,
+  type WordCountBlockDecision,
+  type ExclusionReason,
+  type BlockClassificationEntry,
+  type StructuredPdfBlock,
+  type WordCountCategoryBreakdown,
+  type WordToken,
+  type CountableBlockInput,
+};
+
 export const DEFAULT_IGCSE_SOFT_WORD_LIMIT = 2000;
 export const DEFAULT_IGCSE_WORD_LIMIT = 2200;
 export const DEFAULT_MIN_ANNOTATION_WORDS = 10;
@@ -83,9 +117,11 @@ export interface GeographyWordCountResult {
   warningWordLimit: number;
   wordLimit: number;
   breakdown: WordCountBreakdown;
+  categoryBreakdown: WordCountCategoryBreakdown;
   warningZone: WarningThresholdInfo;
   overshoot: OvershootThresholdInfo;
   blocks: ParsedWordBlock[];
+  structuredBlocks?: StructuredPdfBlock[];
 }
 
 export type WordCountDocumentInput =
@@ -114,7 +150,7 @@ const REFERENCES_HEADING_REGEX =
   /^(?:#{1,6}\s+)?(?:(?:\d+(?:\.\d+)*|[IVXLCDM]+)[.):-]?\s+)?(?:references?|bibliography|works?\s+cited|reference\s+list|sources?\s+(?:list|cited|of\s+information)|further\s+reading)\s*:?$/i;
 
 const FIGURE_TITLE_PREFIX_REGEX =
-  /^(?:figure|fig\.?|graph|chart|map|diagram|photo(?:graph)?|plate|scatter\s*graph|bar\s*chart|pie\s*chart|choropleth\s*map|rose\s*diagram|kite\s*diagram)\s*(?:\d+(?:\.\d+)*[a-z]?)?\s*[:\-–—]\s+/i;
+  /^(?:figure|fig\.?|graph|chart|map|diagram|photo(?:graph)?|image|plate|scatter\s*graph|bar\s*chart|pie\s*chart|choropleth\s*map|rose\s*diagram|kite\s*diagram|source\s*:|caption\s*:|key\s*:|legend\s*:)\s*(?:\d+(?:\.\d+)*[a-z]?)?\s*(?:[:.\-–—]\s+.*|$)/i;
 
 const TABLE_TITLE_PREFIX_REGEX =
   /^(?:table|tab\.?)\s*\d+(?:\.\d+)*[a-z]?\s*(?:[:\-–—]\s+.*)?$/i;
@@ -158,24 +194,12 @@ function stripInlineMarkdown(text: string): string {
 }
 
 export function tokenizeWords(text: string): Array<{ word: string; start: number; end: number }> {
-  const tokens: Array<{ word: string; start: number; end: number }> = [];
-  if (!text) return tokens;
-
-  const regex = new RegExp(WORD_TOKEN_REGEX.source, 'gu');
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(text)) !== null) {
-    tokens.push({
-      word: match[0],
-      start: match.index,
-      end: match.index + match[0].length,
-    });
-  }
-  return tokens;
+  return tokenizeGoogleDocsWords(text);
 }
 
 function countWordsInCleanText(text: string): number {
   const cleaned = stripInlineMarkdown(text);
-  return tokenizeWords(cleaned).length;
+  return countGoogleDocsWordsInText(cleaned);
 }
 
 function stripHtmlTagsToText(html: string): string {
@@ -416,19 +440,20 @@ function getCutoffCharIndex(
 }
 
 function splitBlockAtWordLimit(rawText: string, wordsAllowed: number): { before: string; after: string } {
+  const normalized = normalizeGoogleDocsText(rawText);
   if (wordsAllowed <= 0) {
-    return { before: '', after: rawText.trimStart() };
+    return { before: '', after: normalized.trimStart() };
   }
 
-  const rawTokens = tokenizeWords(rawText);
+  const rawTokens = tokenizeGoogleDocsWords(normalized);
   if (rawTokens.length <= wordsAllowed) {
-    return { before: rawText, after: '' };
+    return { before: normalized, after: '' };
   }
 
-  const adjustedEnd = getCutoffCharIndex(rawText, rawTokens, wordsAllowed);
+  const adjustedEnd = getCutoffCharIndex(normalized, rawTokens, wordsAllowed);
   return {
-    before: rawText.slice(0, adjustedEnd).trimEnd(),
-    after: rawText.slice(adjustedEnd).trimStart(),
+    before: normalized.slice(0, adjustedEnd).trimEnd(),
+    after: normalized.slice(adjustedEnd).trimStart(),
   };
 }
 
@@ -438,20 +463,21 @@ function splitBlockIntoZoneSegments(
   warningWordLimit: number,
   wordLimit: number
 ): WordBlockSegment[] {
-  const rawTokens = tokenizeWords(rawText);
+  const normalized = normalizeGoogleDocsText(rawText);
+  const rawTokens = tokenizeGoogleDocsWords(normalized);
   const amberWordsAllowed = Math.max(0, warningWordLimit - cumulativeBefore);
   const redWordsAllowed = Math.max(0, wordLimit - cumulativeBefore);
 
-  const amberSplitIndex = getCutoffCharIndex(rawText, rawTokens, amberWordsAllowed);
+  const amberSplitIndex = getCutoffCharIndex(normalized, rawTokens, amberWordsAllowed);
   const redSplitIndex = Math.max(
     amberSplitIndex,
-    getCutoffCharIndex(rawText, rawTokens, redWordsAllowed)
+    getCutoffCharIndex(normalized, rawTokens, redWordsAllowed)
   );
 
   const segments: WordBlockSegment[] = [];
-  const normalText = rawText.slice(0, amberSplitIndex).trimEnd();
-  const amberText = rawText.slice(amberSplitIndex, redSplitIndex).trim();
-  const redText = rawText.slice(redSplitIndex).trimStart();
+  const normalText = normalized.slice(0, amberSplitIndex).trimEnd();
+  const amberText = normalized.slice(amberSplitIndex, redSplitIndex).trim();
+  const redText = normalized.slice(redSplitIndex).trimStart();
 
   if (normalText) segments.push({ zone: 'normal', text: normalText });
   if (amberText) segments.push({ zone: 'amber', text: amberText });
@@ -623,35 +649,7 @@ export function calculateGeographyCWKWords(
       }
 
       if (kind === 'ANNOTATION') {
-        const { figureTitle, captionRemainder } = splitFigureTitleAndCaption(content);
-        if (captionRemainder) {
-          pushNonBodyBlock(figureTitle, figureTitle, 'figure_title', false);
-          const cleanAnn = captionRemainder.replace(ANNOTATION_TAG_STRIP_REGEX, '').trim();
-          const wc = countWordsInCleanText(cleanAnn);
-          if (wc > 0) {
-            pushNonBodyBlock(
-              captionRemainder,
-              cleanAnn,
-              wc >= minAnnotationWords ? 'annotation_included' : 'annotation_excluded',
-              wc >= minAnnotationWords,
-              wc
-            );
-          }
-        } else if (FIGURE_TITLE_PREFIX_REGEX.test(content)) {
-          pushNonBodyBlock(content, content, 'figure_title', false);
-        } else {
-          const cleanAnn = content.replace(ANNOTATION_TAG_STRIP_REGEX, '').trim();
-          const wc = countWordsInCleanText(cleanAnn);
-          if (wc > 0) {
-            pushNonBodyBlock(
-              content,
-              cleanAnn,
-              wc >= minAnnotationWords ? 'annotation_included' : 'annotation_excluded',
-              wc >= minAnnotationWords,
-              wc
-            );
-          }
-        }
+        pushNonBodyBlock(content, content, 'figure_title', false);
         prevWasFigureOrImage = true;
         continue;
       }
@@ -697,28 +695,19 @@ export function calculateGeographyCWKWords(
       continue;
     }
 
-    // 5. References / Bibliography heading & body
+    // 5. References / Bibliography heading & body (exclude everything to end of document)
     if (REFERENCES_HEADING_REGEX.test(line)) {
       inReferences = true;
       const cleanHeading = stripInlineMarkdown(line.replace(/^#{1,6}\s+/, ''));
-      pushNonBodyBlock(line, cleanHeading, 'heading', false);
+      pushNonBodyBlock(line, cleanHeading, 'references', false);
       prevWasFigureOrImage = false;
       continue;
     }
 
     if (inReferences) {
-      if (
-        isHeadingLine(line, nextLine) &&
-        CORE_STAGE_HEADING_PATTERNS.some((pat) =>
-          pat.test(line.replace(/^#{1,6}\s+/, '').trim())
-        )
-      ) {
-        inReferences = false;
-      } else {
-        pushNonBodyBlock(line, stripInlineMarkdown(line), 'references', false);
-        prevWasFigureOrImage = false;
-        continue;
-      }
+      pushNonBodyBlock(line, stripInlineMarkdown(line), 'references', false);
+      prevWasFigureOrImage = false;
+      continue;
     }
 
     // 6. Headings (Markdown #..######, stage headings, numbered headings, ALL-CAPS titles)
@@ -769,43 +758,23 @@ export function calculateGeographyCWKWords(
       }
     }
 
-    // 8. Explicit Annotations / Image Captions / Map Labels / Graph Annotations (10-word rule)
+    // 8. Explicit Annotations / Image Captions / Map Labels / Graph Annotations
     const annotationText = extractAnnotationCandidateText(line, prevWasFigureOrImage);
     if (annotationText !== null) {
       if (annotationText.length > 0) {
         const cleanAnn = stripInlineMarkdown(annotationText.replace(ANNOTATION_TAG_STRIP_REGEX, '').trim());
         const wc = countWordsInCleanText(cleanAnn);
         if (wc > 0) {
-          pushNonBodyBlock(
-            line,
-            cleanAnn,
-            wc >= minAnnotationWords ? 'annotation_included' : 'annotation_excluded',
-            wc >= minAnnotationWords,
-            wc
-          );
+          pushNonBodyBlock(line, cleanAnn, 'figure_title', false, wc);
         }
       }
       prevWasFigureOrImage = true;
       continue;
     }
 
-    // 9. Figure / Graph / Map Titles (excluded)
+    // 9. Figure / Graph / Map / Diagram / Photo / Source Captions (strictly excluded)
     if (FIGURE_TITLE_PREFIX_REGEX.test(line)) {
-      const { figureTitle, captionRemainder } = splitFigureTitleAndCaption(line);
-      pushNonBodyBlock(figureTitle, stripInlineMarkdown(figureTitle), 'figure_title', false);
-      if (captionRemainder) {
-        const cleanAnn = stripInlineMarkdown(captionRemainder.replace(ANNOTATION_TAG_STRIP_REGEX, '').trim());
-        const wc = countWordsInCleanText(cleanAnn);
-        if (wc > 0) {
-          pushNonBodyBlock(
-            captionRemainder,
-            cleanAnn,
-            wc >= minAnnotationWords ? 'annotation_included' : 'annotation_excluded',
-            wc >= minAnnotationWords,
-            wc
-          );
-        }
-      }
+      pushNonBodyBlock(line, stripInlineMarkdown(line), 'figure_title', false);
       prevWasFigureOrImage = true;
       continue;
     }
@@ -965,6 +934,59 @@ export function calculateGeographyCWKWords(
     ? Math.min(totalWords, wordLimit) - warningWordLimit
     : 0;
 
+  const structuredBlocks: StructuredPdfBlock[] = blocks
+    .filter((b) => b.category !== 'page_marker' && b.wordCount > 0)
+    .map((b, idx) => {
+      let exclusionReason: ExclusionReason | undefined;
+      if (!b.included) {
+        switch (b.category) {
+          case 'heading':
+            exclusionReason = 'HEADING';
+            break;
+          case 'table':
+            exclusionReason = 'TABLE';
+            break;
+          case 'figure_title':
+            exclusionReason = 'CAPTION';
+            break;
+          case 'references':
+            exclusionReason = 'BIBLIOGRAPHY';
+            break;
+          case 'annotation_excluded':
+            exclusionReason = 'DIAGRAM_LABEL';
+            break;
+          case 'toc_or_meta':
+          default:
+            exclusionReason = 'HEADER_FOOTER';
+            break;
+        }
+      }
+      return {
+        id: `txt-${idx}`,
+        page: b.page ?? 1,
+        text: b.cleanText,
+        lines: b.cleanText.split('\n'),
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        xPercent: 0,
+        yPercent: 0,
+        fontSize: 11,
+        fontNames: [],
+        isBold: b.category === 'heading',
+        isItalic: false,
+        isCentered: false,
+        charCount: b.cleanText.length,
+        columnCountHint: b.category === 'table' ? 2 : 1,
+        decision: b.included ? 'INCLUDE' : 'EXCLUDE',
+        exclusionReason,
+        wordCount: b.wordCount,
+      };
+    });
+
+  const categoryBreakdown = computeCategoryBreakdown(structuredBlocks);
+
   return {
     totalWords,
     evaluated_payload: totalWords,
@@ -973,6 +995,7 @@ export function calculateGeographyCWKWords(
     warningWordLimit,
     wordLimit,
     breakdown,
+    categoryBreakdown,
     warningZone: {
       isInWarningZone,
       warningWordLimit,
@@ -993,5 +1016,200 @@ export function calculateGeographyCWKWords(
       firstDisqualifiedQuote: isOvershoot ? firstDisqualifiedQuote : '',
     },
     blocks,
+    structuredBlocks,
+  };
+}
+
+function mapExclusionReasonToCategory(reason?: ExclusionReason): TextBlockCategory {
+  switch (reason) {
+    case 'HEADING':
+    case 'COVER_PAGE':
+      return 'heading';
+    case 'TABLE':
+      return 'table';
+    case 'CAPTION':
+      return 'figure_title';
+    case 'BIBLIOGRAPHY':
+      return 'references';
+    case 'DIAGRAM_LABEL':
+      return 'annotation_excluded';
+    case 'HEADER_FOOTER':
+    case 'TOC':
+    default:
+      return 'toc_or_meta';
+  }
+}
+
+/**
+ * Stage 2 Deterministic Word Count Builder.
+ * Takes classified `StructuredPdfBlock[]` (respecting any teacher `manualOverride`)
+ * and computes the exact Google Docs-parity word count, category breakdown,
+ * warning zone, and overshoot threshold strictly from verbatim included block text.
+ */
+export function buildWordCountResultFromBlocks(
+  rawBlocks: StructuredPdfBlock[],
+  options?: WordCountOptions
+): GeographyWordCountResult {
+  const wordLimit =
+    typeof options?.wordLimit === 'number' && Number.isFinite(options.wordLimit) && options.wordLimit > 0
+      ? Math.round(options.wordLimit)
+      : DEFAULT_IGCSE_WORD_LIMIT;
+  const warningWordLimit = resolveWarningWordLimit(wordLimit, options?.warningWordLimit);
+
+  const normalizedBlocks: StructuredPdfBlock[] = rawBlocks.map((b) => ({
+    ...b,
+    wordCount: countGoogleDocsWordsInText(b.text),
+  }));
+
+  const totalWords = countGoogleDocsWords(normalizedBlocks);
+  const categoryBreakdown = computeCategoryBreakdown(normalizedBlocks);
+
+  const breakdown: WordCountBreakdown = {
+    bodyWords: categoryBreakdown.includedBodyWords,
+    includedAnnotationWords: 0,
+    excludedShortAnnotationWords: 0,
+    excludedHeadingWords: categoryBreakdown.headings,
+    excludedFigureTitleWords: categoryBreakdown.captions,
+    excludedTableWords: categoryBreakdown.tables,
+    excludedReferenceWords: categoryBreakdown.bibliography,
+    excludedMetaWords: categoryBreakdown.headersFootersArtifacts,
+  };
+
+  let rawExtractWords = 0;
+  let cumulativeIncluded = 0;
+
+  let warningBlockIndex: number | null = null;
+  let warningPage: number | null = null;
+  let warningCutoffAnchorQuote = '';
+  let firstWarningQuote = '';
+
+  let overshootBlockIndex: number | null = null;
+  let overshootPage: number | null = null;
+  let cutoffAnchorQuote = '';
+  let firstDisqualifiedQuote = '';
+
+  const parsedBlocks: ParsedWordBlock[] = normalizedBlocks.map((b, index) => {
+    const included = getEffectiveBlockDecision(b) === 'INCLUDE';
+    const category: TextBlockCategory = included
+      ? 'body'
+      : mapExclusionReasonToCategory(b.exclusionReason);
+
+    if (!included && b.exclusionReason === 'DIAGRAM_LABEL') {
+      breakdown.excludedShortAnnotationWords += b.wordCount;
+      breakdown.excludedMetaWords = Math.max(0, breakdown.excludedMetaWords - b.wordCount);
+    }
+
+    rawExtractWords += b.wordCount;
+    const before = cumulativeIncluded;
+    if (included) {
+      cumulativeIncluded += b.wordCount;
+    }
+    const after = cumulativeIncluded;
+
+    const parsed: ParsedWordBlock = {
+      index,
+      rawText: b.text,
+      cleanText: b.text,
+      category,
+      included,
+      wordCount: b.wordCount,
+      cumulativeIncludedWordsBefore: before,
+      cumulativeIncludedWordsAfter: after,
+      page: b.page,
+    };
+
+    if (included) {
+      parsed.segments = splitBlockIntoZoneSegments(b.text, before, warningWordLimit, wordLimit);
+    }
+
+    if (included && warningBlockIndex === null && after > warningWordLimit) {
+      const warningRemaining = Math.max(0, warningWordLimit - before);
+      const warningSplit = splitBlockAtWordLimit(b.text, warningRemaining);
+      parsed.warningWordIndexInBlock = warningRemaining;
+
+      warningBlockIndex = index;
+      warningPage = b.page;
+
+      const beforeTokens = tokenizeGoogleDocsWords(warningSplit.before).map((t) => t.word);
+      const afterTokens = tokenizeGoogleDocsWords(warningSplit.after).map((t) => t.word);
+      warningCutoffAnchorQuote = makeQuoteFromWords(beforeTokens, true, 8);
+      firstWarningQuote = makeQuoteFromWords(afterTokens, false, 8);
+    }
+
+    if (included && overshootBlockIndex === null && after > wordLimit) {
+      const remaining = Math.max(0, wordLimit - before);
+      const split = splitBlockAtWordLimit(b.text, remaining);
+      parsed.overshootWordIndexInBlock = remaining;
+      parsed.textBeforeLimit = split.before;
+      parsed.textAfterLimit = split.after;
+
+      overshootBlockIndex = index;
+      overshootPage = b.page;
+
+      const beforeTokens = tokenizeGoogleDocsWords(split.before).map((t) => t.word);
+      const afterTokens = tokenizeGoogleDocsWords(split.after).map((t) => t.word);
+      cutoffAnchorQuote = makeQuoteFromWords(beforeTokens, true, 8);
+      firstDisqualifiedQuote = makeQuoteFromWords(afterTokens, false, 8);
+    }
+
+    return parsed;
+  });
+
+  if (warningBlockIndex !== null && !warningCutoffAnchorQuote) {
+    for (let j = warningBlockIndex - 1; j >= 0; j--) {
+      if (parsedBlocks[j].included && parsedBlocks[j].wordCount > 0) {
+        const toks = tokenizeGoogleDocsWords(parsedBlocks[j].cleanText).map((t) => t.word);
+        warningCutoffAnchorQuote = makeQuoteFromWords(toks, true, 8);
+        break;
+      }
+    }
+  }
+
+  if (overshootBlockIndex !== null && !cutoffAnchorQuote) {
+    for (let j = overshootBlockIndex - 1; j >= 0; j--) {
+      if (parsedBlocks[j].included && parsedBlocks[j].wordCount > 0) {
+        const toks = tokenizeGoogleDocsWords(parsedBlocks[j].cleanText).map((t) => t.word);
+        cutoffAnchorQuote = makeQuoteFromWords(toks, true, 8);
+        break;
+      }
+    }
+  }
+
+  const isInWarningZone = totalWords > warningWordLimit;
+  const isOvershoot = totalWords > wordLimit;
+  const wordsInWarningZone = isInWarningZone
+    ? Math.min(totalWords, wordLimit) - warningWordLimit
+    : 0;
+
+  return {
+    totalWords,
+    evaluated_payload: totalWords,
+    excluded_ancillaries: Math.max(0, rawExtractWords - totalWords),
+    raw_file_extract: rawExtractWords,
+    warningWordLimit,
+    wordLimit,
+    breakdown,
+    categoryBreakdown,
+    warningZone: {
+      isInWarningZone,
+      warningWordLimit,
+      wordsInWarningZone,
+      blockIndex: isInWarningZone ? warningBlockIndex : null,
+      page: isInWarningZone ? warningPage : null,
+      cutoffAnchorQuote: isInWarningZone ? warningCutoffAnchorQuote : '',
+      firstWarningQuote: isInWarningZone ? firstWarningQuote : '',
+    },
+    overshoot: {
+      isOvershoot,
+      wordLimit,
+      totalCountedWords: totalWords,
+      overshootBy: Math.max(0, totalWords - wordLimit),
+      blockIndex: isOvershoot ? overshootBlockIndex : null,
+      page: isOvershoot ? overshootPage : null,
+      cutoffAnchorQuote: isOvershoot ? cutoffAnchorQuote : '',
+      firstDisqualifiedQuote: isOvershoot ? firstDisqualifiedQuote : '',
+    },
+    blocks: parsedBlocks,
+    structuredBlocks: normalizedBlocks,
   };
 }

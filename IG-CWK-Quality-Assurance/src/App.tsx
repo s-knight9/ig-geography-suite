@@ -10,6 +10,7 @@ import ClassBatchResults from './components/ClassBatchResults';
 import CandidateSplitViewer from './components/CandidateSplitViewer'; // NEW: Import the split viewer
 import { StudentSubmission, getSubmissionDocId } from './db';
 import { normalizeEvaluationResult } from './utils/ragStyles';
+import type { StructuredPdfExtraction } from './utils/pdfLayoutExtractor';
 
 export default function App({
   onBackToPortal,
@@ -46,6 +47,7 @@ export default function App({
   const [directoryReports, setDirectoryReports] = useState<StudentSubmission[]>([]);
   const [activeReportIndex, setActiveReportIndex] = useState<number>(-1);
   const [lastEvaluatedText, setLastEvaluatedText] = useState<string>('');
+  const [lastWordCountExtraction, setLastWordCountExtraction] = useState<StructuredPdfExtraction | null>(null);
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
   const [uploadedStage, setUploadedStage] = useState<'Draft' | 'Final'>('Draft');
   const [compareNames, setCompareNames] = useState<{ cwk1: string, cwk2: string } | null>(null);
@@ -57,10 +59,12 @@ export default function App({
     title: string, 
     file?: File | null, 
     stage: 'Draft' | 'Final' = 'Draft',
-    classInfo?: { className: string; assignmentName: string }
+    classInfo?: { className: string; assignmentName: string },
+    wordCountExtraction?: StructuredPdfExtraction | null
   ) => {
     setCandidateName(title);
     setLastEvaluatedText(text && !text.startsWith('data:') ? text : '');
+    setLastWordCountExtraction(wordCountExtraction || null);
     setAppState('moderating');
     setCompareNames(null);
     setCompareFiles(null);
@@ -72,7 +76,18 @@ export default function App({
       const response = await fetch('/api/evaluate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text })
+        body: JSON.stringify({
+          text,
+          ...(wordCountExtraction && wordCountExtraction.blocks.length > 0
+            ? {
+                wordCountExtraction: {
+                  blocks: wordCountExtraction.blocks,
+                  medianBodyFontSize: wordCountExtraction.medianBodyFontSize,
+                  numPages: wordCountExtraction.numPages,
+                },
+              }
+            : {}),
+        })
       });
       if (response.ok) {
         const rawData = await response.json();
@@ -229,6 +244,7 @@ export default function App({
     setDirectoryReports([]);
     setActiveReportIndex(-1);
     setLastEvaluatedText('');
+    setLastWordCountExtraction(null);
     setUploadedFile(null);
     setUploadedStage('Draft');
     setAppState('upload');
@@ -243,7 +259,9 @@ export default function App({
       <>
         <div style={{ display: appState === 'upload' ? 'block' : 'none' }}>
           <UploadView
-            onUploadComplete={(text, title, file, stage, classInfo) => handleEvaluate(text, title, file, stage, classInfo)}
+            onUploadComplete={(text, title, file, stage, classInfo, extraction) =>
+              handleEvaluate(text, title, file, stage, classInfo, extraction)
+            }
             onCompareComplete={(cwk1, cwk2, title, n1, n2, f1, f2) => handleCompareEvaluate(cwk1, cwk2, title, n1, n2, f1, f2)}
             onClassBatchComplete={(results) => { setBatchResults(results); setAppState('classBatchResults'); }}
             onLogout={onBackToPortal || (() => setIsLoggedIn(false))}
@@ -342,6 +360,7 @@ export default function App({
       evaluation={evaluation}
       candidateName={candidateName}
       documentText={lastEvaluatedText}
+      wordCountExtraction={lastWordCountExtraction}
       uploadedFile={uploadedFile}
       uploadedStage={uploadedStage}
       isDarkMode={isDarkMode}

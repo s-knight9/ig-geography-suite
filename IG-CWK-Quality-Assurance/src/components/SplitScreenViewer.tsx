@@ -31,18 +31,23 @@ import InteractiveCourseworkPdfViewer, {
 import { HeaderReportNav, FloatingSideReportArrows } from './ReportNavigationControls';
 import {
   WordLimitOvershootBanner,
-  ParsedDocumentOvershootPreview,
   readWordLimitPreference,
   writeWordLimitPreference,
-  clampWordLimit,
   readWordCountWarningZonePreference,
   writeWordCountWarningZonePreference,
 } from './WordLimitOvershootBanner';
+import { WordCountAuditDrawer } from './WordCountAuditDrawer';
 import type { PdfWordCountAnalysis } from '../utils/pdfWordCountAnalyzer';
 import { downloadFeedbackPDF } from '../pdfReport';
 import { CwkFeedbackItem, getDraftGradeAndBand, normalizeEvaluationResult } from '../utils/ragStyles';
 import { DEFAULT_INCOMPLETE_EBI_NOTICE } from '../utils/cwkGradingRules';
-import { resolveWarningWordLimit } from '../utils/wordCountParser';
+import {
+  applyBlockClassificationsAndOverrides,
+  buildWordCountResultFromBlocks,
+  getEffectiveBlockDecision,
+  resolveWarningWordLimit,
+  type WordCountBlockDecision,
+} from '../utils/wordCountParser';
 import type { ResolvedPdfLocation } from '../utils/pdfCoordinateResolver';
 import {
   readIncludeMarginTagsPreference,
@@ -85,8 +90,14 @@ export default function SplitScreenViewer({
 
   const [wordLimit, setWordLimit] = useState<number>(readWordLimitPreference);
   const [pdfWordAnalysis, setPdfWordAnalysis] = useState<PdfWordCountAnalysis | null>(null);
-  const [showWordBreakdown, setShowWordBreakdown] = useState(false);
-  const [showOvershootTextPreview, setShowOvershootTextPreview] = useState(false);
+  const [isClassifyingBlocks, setIsClassifyingBlocks] = useState(false);
+  const [showWordAuditDrawer, setShowWordAuditDrawer] = useState(false);
+  const [manualBlockOverrides, setManualBlockOverrides] = useState<Record<string, WordCountBlockDecision>>(
+    () =>
+      (initialStage === 'Final'
+        ? initialStudent.finalEvaluation?.word_counts?.manual_block_overrides
+        : initialStudent.draftEvaluation?.word_counts?.manual_block_overrides) ?? {}
+  );
   const [isNavigatingReport, setIsNavigatingReport] = useState(false);
   const [navAutoSaveStatus, setNavAutoSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
   const navSavedTimerRef = useRef<number | null>(null);
@@ -113,8 +124,12 @@ export default function SplitScreenViewer({
         setJumpRequest(null);
         setReplaceSuccess(false);
         setPdfWordAnalysis(null);
-        setShowWordBreakdown(false);
-        setShowOvershootTextPreview(false);
+        setShowWordAuditDrawer(false);
+        setManualBlockOverrides(
+          (next.draftEvaluation?.word_counts?.manual_block_overrides ??
+            next.finalEvaluation?.word_counts?.manual_block_overrides) ??
+            {}
+        );
         setActiveStage((prevStage) => {
           if (prevStage === 'Compare' && (next.comparativeEvaluation || (next.draftEvaluation && next.finalEvaluation))) {
             return 'Compare';
@@ -506,9 +521,6 @@ export default function SplitScreenViewer({
   const effectiveWarningLimit =
     pdfWordAnalysis?.wordCountResult.warningWordLimit ??
     resolveWarningWordLimit(wordLimit);
-  const effectiveBreakdown =
-    pdfWordAnalysis?.wordCountResult.breakdown ??
-    activeEvaluation?.word_counts?.breakdown;
   const effectiveWarningPage =
     pdfWordAnalysis?.wordCountResult.warningZone.page ?? null;
   const effectiveOvershootPage =
@@ -521,6 +533,119 @@ export default function SplitScreenViewer({
     effectiveWordCount <= wordLimit;
   const isWordLimitOvershoot = activeStage !== 'Compare' && effectiveWordCount > wordLimit;
   const showWordAlertBanner = activeStage !== 'Compare' && effectiveWordCount > effectiveWarningLimit;
+
+  // Sync manual block overrides when toggling between Draft and Final stages
+  const lastSyncedStageKeyRef = useRef<string>(
+    `${initialStudent.candidateName}::${initialStudent.className}::${initialStudent.assignmentName}::${activeStage}`
+  );
+  React.useEffect(() => {
+    const stageKey = `${student.candidateName}::${student.className}::${student.assignmentName}::${activeStage}`;
+    if (stageKey !== lastSyncedStageKeyRef.current) {
+      lastSyncedStageKeyRef.current = stageKey;
+      const stageEval = activeStage === 'Final' ? student.finalEvaluation : student.draftEvaluation;
+      setManualBlockOverrides(stageEval?.word_counts?.manual_block_overrides ?? {});
+    }
+  }, [student.candidateName, student.className, student.assignmentName, student.draftEvaluation, student.finalEvaluation, activeStage]);
+
+  const handleToggleBlockOverride = React.useCallback(
+    (blockId: string) => {
+      if (!pdfWordAnalysis) return;
+      const target = pdfWordAnalysis.blocks.find((b) => b.id === blockId);
+      if (!target) return;
+
+      const currentEffective = getEffectiveBlockDecision(target);
+      const nextDecision: WordCountBlockDecision =
+        currentEffective === 'INCLUDE' ? 'EXCLUDE' : 'INCLUDE';
+
+      setManualBlockOverrides((prev) => {
+        const nextOverrides: Record<string, WordCountBlockDecision> = { ...prev };
+        // If flipping back to automated classification, clear manual override cleanly
+        if (nextDecision === target.decision) {
+          delete nextOverrides[blockId];
+        } else {
+          nextOverrides[blockId] = nextDecision;
+        }
+
+        const updatedBlocks = applyBlockClassificationsAndOverrides(
+          pdfWordAnalysis.blocks,
+          undefined,
+          nextOverrides
+        ).map((b) =>
+          b.id === blockId && nextOverrides[blockId] === undefined
+            ? { ...b, manualOverride: undefined }
+            : b
+        );
+        const recalculated = buildWordCountResultFromBlocks(updatedBlocks, { wordLimit });
+        const compactClassifications: Record<string, { decision: WordCountBlockDecision; reason?: any }> = {};
+        if (pdfWordAnalysis.classificationSource === 'llm_verified') {
+          for (const b of pdfWordAnalysis.blocks) {
+            compactClassifications[b.id] =
+              b.decision === 'EXCLUDE'
+                ? { decision: 'EXCLUDE', reason: b.exclusionReason }
+                : { decision: 'INCLUDE' };
+          }
+        }
+
+        void persistActiveEvaluation((evalCopy) => {
+          evalCopy.word_counts = {
+            ...evalCopy.word_counts,
+            evaluated_payload: recalculated.evaluated_payload,
+            excluded_ancillaries: recalculated.excluded_ancillaries,
+            raw_file_extract: recalculated.raw_file_extract,
+            word_limit: recalculated.wordLimit,
+            warning_word_limit: recalculated.warningWordLimit,
+            is_in_warning_zone: recalculated.warningZone.isInWarningZone,
+            is_overshoot: recalculated.overshoot.isOvershoot,
+            overshoot_by: recalculated.overshoot.overshootBy,
+            overshoot_page: recalculated.overshoot.page ?? undefined,
+            cutoff_anchor_quote: recalculated.overshoot.cutoffAnchorQuote || undefined,
+            breakdown: recalculated.breakdown,
+            category_breakdown: recalculated.categoryBreakdown,
+            classification_source: pdfWordAnalysis.classificationSource,
+            block_classifications:
+              Object.keys(compactClassifications).length > 0
+                ? compactClassifications
+                : evalCopy.word_counts?.block_classifications,
+            manual_block_overrides: nextOverrides,
+            median_body_font_size: pdfWordAnalysis.medianBodyFontSize,
+          };
+          return true;
+        });
+
+        return nextOverrides;
+      });
+    },
+    [pdfWordAnalysis, wordLimit, persistActiveEvaluation]
+  );
+
+  const handleResetBlockOverrides = React.useCallback(() => {
+    setManualBlockOverrides({});
+    if (!pdfWordAnalysis) return;
+    const resetBlocks = pdfWordAnalysis.blocks.map((b) => ({
+      ...b,
+      manualOverride: undefined,
+    }));
+    const recalculated = buildWordCountResultFromBlocks(resetBlocks, { wordLimit });
+    void persistActiveEvaluation((evalCopy) => {
+      evalCopy.word_counts = {
+        ...evalCopy.word_counts,
+        evaluated_payload: recalculated.evaluated_payload,
+        excluded_ancillaries: recalculated.excluded_ancillaries,
+        raw_file_extract: recalculated.raw_file_extract,
+        word_limit: recalculated.wordLimit,
+        warning_word_limit: recalculated.warningWordLimit,
+        is_in_warning_zone: recalculated.warningZone.isInWarningZone,
+        is_overshoot: recalculated.overshoot.isOvershoot,
+        overshoot_by: recalculated.overshoot.overshootBy,
+        overshoot_page: recalculated.overshoot.page ?? undefined,
+        cutoff_anchor_quote: recalculated.overshoot.cutoffAnchorQuote || undefined,
+        breakdown: recalculated.breakdown,
+        category_breakdown: recalculated.categoryBreakdown,
+        manual_block_overrides: {},
+      };
+      return true;
+    });
+  }, [pdfWordAnalysis, wordLimit, persistActiveEvaluation]);
 
   const queueExecutiveSummaryPersist = (updatedStudent: StudentSubmission) => {
     studentRef.current = updatedStudent;
@@ -943,6 +1068,9 @@ export default function SplitScreenViewer({
                   wordLimit={wordLimit}
                   onWordLimitChange={handleWordLimitChange}
                   onWordCountComputed={setPdfWordAnalysis}
+                  savedBlockClassifications={activeEvaluation?.word_counts?.block_classifications}
+                  manualBlockOverrides={manualBlockOverrides}
+                  onClassificationStateChange={setIsClassifyingBlocks}
                   showWordCountWarningZone={showWordCountWarningZone}
                   onToggleWordCountWarningZone={handleToggleWordCountWarningZone}
                 />
@@ -1024,20 +1152,11 @@ export default function SplitScreenViewer({
                   }
                   onToggleTextPreview={
                     pdfWordAnalysis
-                      ? () => setShowOvershootTextPreview((v) => !v)
+                      ? () => setShowWordAuditDrawer((v) => !v)
                       : undefined
                   }
-                  isTextPreviewOpen={showOvershootTextPreview}
+                  isTextPreviewOpen={showWordAuditDrawer}
                   sticky={false}
-                />
-              </div>
-            )}
-
-            {showOvershootTextPreview && pdfWordAnalysis && (
-              <div className="mb-5 print:hidden">
-                <ParsedDocumentOvershootPreview
-                  wordCountResult={pdfWordAnalysis.wordCountResult}
-                  onWordLimitChange={handleWordLimitChange}
                 />
               </div>
             )}
@@ -1230,10 +1349,10 @@ export default function SplitScreenViewer({
                       </span>
                       <button
                         type="button"
-                        onClick={() => setShowWordBreakdown((v) => !v)}
+                        onClick={() => setShowWordAuditDrawer((v) => !v)}
                         className="text-[10px] font-bold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
                       >
-                        {showWordBreakdown ? 'Hide rules' : 'Syllabus rules'}
+                        {showWordAuditDrawer ? 'Hide audit' : 'Audit count'}
                       </button>
                     </div>
                     <div className="flex items-baseline gap-1">
@@ -1255,74 +1374,29 @@ export default function SplitScreenViewer({
                   </div>
                 </div>
 
-                {showWordBreakdown && (
-                  <div className="print:hidden rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-900/50 p-4 text-xs space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-700">
-                      <span className="font-black uppercase tracking-wider text-[11px] text-slate-700 dark:text-slate-200">
-                        IGCSE Geography Strict Word Count Breakdown
-                      </span>
-                      <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-300">
-                        <span>Word Limit:</span>
-                        <input
-                          type="number"
-                          min={100}
-                          max={10000}
-                          step={50}
-                          value={wordLimit}
-                          onChange={(e) => {
-                            const parsed = Number(e.target.value);
-                            if (Number.isFinite(parsed) && parsed >= 100) {
-                              handleWordLimitChange(clampWordLimit(parsed));
-                            }
-                          }}
-                          className="w-20 px-2 py-0.5 rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs font-black text-slate-800 dark:text-slate-100 outline-none"
-                        />
-                      </label>
-                    </div>
-                    {effectiveBreakdown ? (
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
-                        <div className="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                          <span className="text-slate-400 block">Body Prose (+)</span>
-                          <span className="font-black text-emerald-600 dark:text-emerald-400">{effectiveBreakdown.bodyWords}</span>
-                        </div>
-                        <div className="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                          <span className="text-slate-400 block">Annotations &ge;10w (+)</span>
-                          <span className="font-black text-emerald-600 dark:text-emerald-400">{effectiveBreakdown.includedAnnotationWords}</span>
-                        </div>
-                        <div className="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                          <span className="text-slate-400 block">Short Ann. &lt;10w (-)</span>
-                          <span className="font-black text-slate-500">{effectiveBreakdown.excludedShortAnnotationWords}</span>
-                        </div>
-                        <div className="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                          <span className="text-slate-400 block">Headings / Titles (-)</span>
-                          <span className="font-black text-slate-500">
-                            {effectiveBreakdown.excludedHeadingWords + effectiveBreakdown.excludedFigureTitleWords}
-                          </span>
-                        </div>
-                        <div className="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                          <span className="text-slate-400 block">Data Tables (-)</span>
-                          <span className="font-black text-slate-500">{effectiveBreakdown.excludedTableWords}</span>
-                        </div>
-                        <div className="p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                          <span className="text-slate-400 block">References / Biblio (-)</span>
-                          <span className="font-black text-slate-500">{effectiveBreakdown.excludedReferenceWords}</span>
-                        </div>
-                      </div>
-                    ) : (
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Includes body paragraphs and annotations &ge; 10 words. Excludes headings, figure/graph titles, tables, references/bibliography, and annotations &lt; 10 words.
-                      </p>
-                    )}
-                    {pdfWordAnalysis && (
-                      <button
-                        type="button"
-                        onClick={() => setShowOvershootTextPreview((v) => !v)}
-                        className="text-[11px] font-bold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
-                      >
-                        {showOvershootTextPreview ? 'Hide parsed document audit' : 'Inspect parsed document & stop break'}
-                      </button>
-                    )}
-                  </div>
+                {pdfWordAnalysis && (
+                  <WordCountAuditDrawer
+                    wordCountResult={pdfWordAnalysis.wordCountResult}
+                    blocks={pdfWordAnalysis.blocks}
+                    wordLimit={wordLimit}
+                    onWordLimitChange={handleWordLimitChange}
+                    classificationSource={pdfWordAnalysis.classificationSource}
+                    isClassifying={isClassifyingBlocks}
+                    medianBodyFontSize={pdfWordAnalysis.medianBodyFontSize}
+                    onToggleBlockOverride={handleToggleBlockOverride}
+                    onResetOverrides={handleResetBlockOverrides}
+                    isOpen={showWordAuditDrawer}
+                    onOpenChange={setShowWordAuditDrawer}
+                    onJumpToPage={(page, yPercent) => {
+                      if (viewMode === 'report') setViewMode('split');
+                      setJumpRequest({
+                        itemId: `audit-page-${page}`,
+                        page,
+                        yPercent,
+                        timestamp: Date.now(),
+                      });
+                    }}
+                  />
                 )}
 
                 {/* Moderator Executive Summary */}

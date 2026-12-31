@@ -33,14 +33,22 @@ import {
   readIncludeMarginTagsPreference,
   writeIncludeMarginTagsPreference,
 } from '../utils/annotatedPdfExporter';
-import { DEFAULT_IGCSE_WORD_LIMIT, resolveWarningWordLimit } from '../utils/wordCountParser';
+import {
+  DEFAULT_IGCSE_WORD_LIMIT,
+  resolveWarningWordLimit,
+  applyBlockClassificationsAndOverrides,
+  type BlockClassificationEntry,
+  type WordCountBlockDecision,
+} from '../utils/wordCountParser';
 import {
   extractPositionedLinesFromPdf,
   computePdfWordCountAnalysis,
+  computePdfWordCountAnalysisFromBlocks,
   ExtractedPdfLinesPayload,
   PdfOvershootOverlay,
   PdfWordCountAnalysis,
 } from '../utils/pdfWordCountAnalyzer';
+import { requestBlockClassifications } from '../utils/wordCountBlockClassifier';
 import {
   WordLimitOvershootBanner,
   clampWordLimit,
@@ -79,6 +87,9 @@ interface InteractiveCourseworkPdfViewerProps {
   wordLimit?: number;
   onWordLimitChange?: (limit: number) => void;
   onWordCountComputed?: (analysis: PdfWordCountAnalysis) => void;
+  savedBlockClassifications?: Record<string, BlockClassificationEntry>;
+  manualBlockOverrides?: Record<string, WordCountBlockDecision>;
+  onClassificationStateChange?: (isClassifying: boolean) => void;
   showWordCountWarningZone?: boolean;
   onToggleWordCountWarningZone?: (enabled: boolean) => void;
 }
@@ -446,6 +457,9 @@ export default function InteractiveCourseworkPdfViewer({
   wordLimit,
   onWordLimitChange,
   onWordCountComputed,
+  savedBlockClassifications,
+  manualBlockOverrides,
+  onClassificationStateChange,
   showWordCountWarningZone,
   onToggleWordCountWarningZone,
 }: InteractiveCourseworkPdfViewerProps) {
@@ -466,6 +480,8 @@ export default function InteractiveCourseworkPdfViewer({
   const [isPrintingPdf, setIsPrintingPdf] = useState<boolean>(false);
   const [internalWordLimit, setInternalWordLimit] = useState<number>(DEFAULT_IGCSE_WORD_LIMIT);
   const [extractedPdfLines, setExtractedPdfLines] = useState<ExtractedPdfLinesPayload | null>(null);
+  const [llmBlockClassifications, setLlmBlockClassifications] = useState<Record<string, BlockClassificationEntry> | null>(null);
+  const [classificationSource, setClassificationSource] = useState<'llm_verified' | 'heuristic'>('heuristic');
   const [internalIncludeMarginTags, setInternalIncludeMarginTags] = useState<boolean>(
     readIncludeMarginTagsPreference
   );
@@ -568,6 +584,8 @@ export default function InteractiveCourseworkPdfViewer({
       setNumPages(0);
       setCurrentPage(1);
       setExtractedPdfLines(null);
+      setLlmBlockClassifications(null);
+      setClassificationSource('heuristic');
 
       try {
         const buffer = await fetchCourseworkPdfBytes(pdfUrl);
@@ -646,10 +664,13 @@ export default function InteractiveCourseworkPdfViewer({
     };
   }, [pdfDoc, pdfUrl, items, onResolvedLocations]);
 
-  // Extract positioned PDF lines once per loaded PDF for strict IGCSE word counting & overshoot overlay
+  // Stage 1: Extract layout-aware PDF blocks once per loaded PDF
   useEffect(() => {
     if (!pdfDoc) {
       setExtractedPdfLines(null);
+      setLlmBlockClassifications(null);
+      setClassificationSource('heuristic');
+      onClassificationStateChange?.(false);
       return;
     }
     let cancelled = false;
@@ -665,12 +686,76 @@ export default function InteractiveCourseworkPdfViewer({
     return () => {
       cancelled = true;
     };
-  }, [pdfDoc]);
+  }, [pdfDoc, onClassificationStateChange]);
 
-  const pdfWordAnalysis = useMemo(
-    () => (extractedPdfLines ? computePdfWordCountAnalysis(extractedPdfLines, effectiveWordLimit) : null),
-    [extractedPdfLines, effectiveWordLimit]
-  );
+  // Stage 1b: Apply saved LLM block-ID classifications or request them asynchronously
+  useEffect(() => {
+    if (!extractedPdfLines?.blocks || extractedPdfLines.blocks.length === 0) return;
+    const blocks = extractedPdfLines.blocks;
+    const blockIds = new Set(blocks.map((b) => b.id));
+
+    if (
+      savedBlockClassifications &&
+      Object.keys(savedBlockClassifications).some((id) => blockIds.has(id))
+    ) {
+      setLlmBlockClassifications(savedBlockClassifications);
+      setClassificationSource('llm_verified');
+      onClassificationStateChange?.(false);
+      return;
+    }
+
+    let cancelled = false;
+    onClassificationStateChange?.(true);
+    requestBlockClassifications(
+      {
+        blocks,
+        medianBodyFontSize: extractedPdfLines.medianBodyFontSize ?? 11,
+        numPages: extractedPdfLines.numPages ?? numPages,
+      },
+      pdfUrl
+    )
+      .then((res) => {
+        if (cancelled) return;
+        if (res.source === 'llm_verified' && Object.keys(res.classifications).length > 0) {
+          setLlmBlockClassifications(res.classifications);
+          setClassificationSource('llm_verified');
+        } else {
+          setClassificationSource('heuristic');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) onClassificationStateChange?.(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [extractedPdfLines, savedBlockClassifications, pdfUrl, numPages, onClassificationStateChange]);
+
+  // Stage 2: Deterministic Google Docs word count & cutoff overlays (updates instantly on overrides)
+  const pdfWordAnalysis = useMemo(() => {
+    if (!extractedPdfLines) return null;
+    if (extractedPdfLines.blocks && extractedPdfLines.blocks.length > 0) {
+      const mergedBlocks = applyBlockClassificationsAndOverrides(
+        extractedPdfLines.blocks,
+        llmBlockClassifications ?? undefined,
+        manualBlockOverrides
+      );
+      return computePdfWordCountAnalysisFromBlocks(
+        extractedPdfLines,
+        mergedBlocks,
+        effectiveWordLimit,
+        classificationSource
+      );
+    }
+    return computePdfWordCountAnalysis(extractedPdfLines, effectiveWordLimit);
+  }, [
+    extractedPdfLines,
+    llmBlockClassifications,
+    manualBlockOverrides,
+    effectiveWordLimit,
+    classificationSource,
+  ]);
 
   useEffect(() => {
     if (pdfWordAnalysis && onWordCountComputed) {

@@ -16,6 +16,13 @@ import type {
 export { DEFAULT_INCOMPLETE_EBI_NOTICE };
 export {
   calculateGeographyCWKWords,
+  buildWordCountResultFromBlocks,
+  countGoogleDocsWords,
+  countGoogleDocsWordsInText,
+  tokenizeGoogleDocsWords,
+  normalizeGoogleDocsText,
+  computeCategoryBreakdown,
+  applyBlockClassificationsAndOverrides,
   DEFAULT_IGCSE_SOFT_WORD_LIMIT,
   DEFAULT_IGCSE_WORD_LIMIT,
   DEFAULT_MIN_ANNOTATION_WORDS,
@@ -31,6 +38,11 @@ export type {
   WordCountBreakdown,
   GeographyWordCountResult,
   WordCountDocumentInput,
+  WordCountBlockDecision,
+  ExclusionReason,
+  BlockClassificationEntry,
+  StructuredPdfBlock,
+  WordCountCategoryBreakdown,
 } from './wordCountParser';
 
 export const MISSING_HYPOTHESIS_JUSTIFICATION_EBI =

@@ -2,7 +2,7 @@ import React, { useState, useRef, useMemo } from 'react';
 import { Upload, Trash2, FileText, CheckCircle2, AlertCircle, Loader2, UserPlus, PlayCircle } from 'lucide-react';
 import * as xlsx from 'xlsx';
 import { normalizeEvaluationResult } from '../utils/ragStyles';
-import { extractPageSegmentedTextFromPdf } from '../utils/pdfTextExtractor';
+import { extractStructuredPdfFromFile, type StructuredPdfExtraction } from '../utils/pdfTextExtractor';
 
 export interface ClassMember {
   id: string;
@@ -11,6 +11,7 @@ export interface ClassMember {
   preferredName: string;
   file?: File;
   fileContent?: string;
+  wordCountExtraction?: StructuredPdfExtraction;
   status: 'MISSING' | 'READY' | 'GRADING' | 'DONE' | 'ERROR';
   evaluation?: any;
   error?: string;
@@ -85,10 +86,16 @@ export default function ClassBatchTab({ onComplete }: { onComplete: (results: Cl
 
     // Set temporarily to uploading locally if needed, but here we just read it quickly.
     try {
-      const text = await extractPageSegmentedTextFromPdf(file);
+      const extraction = await extractStructuredPdfFromFile(file);
       setMembers(prev => prev.map(m => {
         if (m.id === id) {
-          return { ...m, file, fileContent: text, status: 'READY' };
+          return {
+            ...m,
+            file,
+            fileContent: extraction.pageSegmentedText,
+            wordCountExtraction: extraction,
+            status: 'READY',
+          };
         }
         return m;
       }));
@@ -127,7 +134,18 @@ export default function ClassBatchTab({ onComplete }: { onComplete: (results: Cl
             const response = await fetch('/api/evaluate', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ text: student.fileContent })
+                body: JSON.stringify({
+                  text: student.fileContent,
+                  ...(student.wordCountExtraction && student.wordCountExtraction.blocks.length > 0
+                    ? {
+                        wordCountExtraction: {
+                          blocks: student.wordCountExtraction.blocks,
+                          medianBodyFontSize: student.wordCountExtraction.medianBodyFontSize,
+                          numPages: student.wordCountExtraction.numPages,
+                        },
+                      }
+                    : {}),
+                })
             });
 
             if (response.ok) {

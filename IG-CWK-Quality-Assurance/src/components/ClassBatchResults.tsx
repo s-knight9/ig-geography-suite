@@ -147,6 +147,7 @@ export default function ClassBatchResults({ results, isDarkMode, toggleDarkMode,
         evaluation={activeEvaluation}
         candidateName={candidateName}
         documentText={currentStudent.fileContent}
+        wordCountExtraction={currentStudent.wordCountExtraction}
         uploadedFile={currentStudent.file}
         initialTeacherMarks={teacherMarksMap[currentStudent.id]}
         onDraftChange={(marks, updatedEval) => {

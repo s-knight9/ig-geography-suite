@@ -1,4 +1,9 @@
 import type { CwkFeedbackItem, RagBadgeColor } from './utils/ragStyles';
+import type {
+  BlockClassificationEntry,
+  WordCountBlockDecision,
+  WordCountCategoryBreakdown,
+} from './utils/googleDocsWordCounter';
 export type { CwkFeedbackItem, RagBadgeColor };
 
 export interface CriterionResult {
@@ -78,6 +83,11 @@ export interface EvaluationResult {
       excludedReferenceWords: number;
       excludedMetaWords: number;
     };
+    category_breakdown?: WordCountCategoryBreakdown;
+    classification_source?: 'llm_verified' | 'heuristic';
+    block_classifications?: Record<string, BlockClassificationEntry>;
+    manual_block_overrides?: Record<string, WordCountBlockDecision>;
+    median_body_font_size?: number;
   };
   moderator_executive_summary: string;
   section_completeness?: SectionCompletenessMap;

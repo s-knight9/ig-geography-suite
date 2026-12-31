@@ -30,8 +30,13 @@ import {
   buildCwkEvaluationSystemPrompt,
   postProcessEvaluationResult,
   calculateGeographyCWKWords,
+  buildWordCountResultFromBlocks,
+  applyBlockClassificationsAndOverrides,
   DEFAULT_IGCSE_WORD_LIMIT,
+  type StructuredPdfBlock,
 } from "./src/utils/cwkGradingRules";
+import { extractStructuredPdfFromDoc } from "./IG-CWK-Quality-Assurance/src/utils/pdfLayoutExtractor";
+import { classifyBlocksWithGemini } from "./IG-CWK-Quality-Assurance/src/utils/wordCountBlockClassifier";
 
 dotenv.config();
 
@@ -916,6 +921,39 @@ Constraints:
   // IG CWK QUALITY ASSURANCE ENDPOINTS
   // ==========================================
 
+  app.post("/api/classify-word-count-blocks", async (req, res) => {
+    try {
+      const blocks = Array.isArray(req.body?.blocks)
+        ? (req.body.blocks as StructuredPdfBlock[])
+        : [];
+      const medianBodyFontSize =
+        typeof req.body?.medianBodyFontSize === "number" && req.body.medianBodyFontSize > 0
+          ? req.body.medianBodyFontSize
+          : 11;
+      const numPages =
+        typeof req.body?.numPages === "number" && req.body.numPages > 0
+          ? Math.round(req.body.numPages)
+          : 1;
+
+      if (blocks.length === 0) {
+        return res.json({ classifications: {}, source: "heuristic" });
+      }
+
+      const ai = getGenAI();
+      const result = await classifyBlocksWithGemini(
+        ai,
+        generateContentWithRetry,
+        blocks,
+        medianBodyFontSize,
+        numPages
+      );
+      return res.json(result);
+    } catch (error: any) {
+      console.warn("[classify-word-count-blocks] Falling back to heuristics:", error?.message || error);
+      return res.json({ classifications: {}, source: "heuristic" });
+    }
+  });
+
   app.post("/api/evaluate", async (req, res) => {
     res.setHeader("Content-Type", "application/json");
     res.status(200);
@@ -930,8 +968,27 @@ Constraints:
         typeof req.body.wordLimit === "number" && req.body.wordLimit > 0
           ? req.body.wordLimit
           : DEFAULT_IGCSE_WORD_LIMIT;
+      const incomingExtraction =
+        req.body.wordCountExtraction &&
+        Array.isArray(req.body.wordCountExtraction.blocks) &&
+        req.body.wordCountExtraction.blocks.length > 0
+          ? {
+              blocks: req.body.wordCountExtraction.blocks as StructuredPdfBlock[],
+              medianBodyFontSize:
+                typeof req.body.wordCountExtraction.medianBodyFontSize === "number" &&
+                req.body.wordCountExtraction.medianBodyFontSize > 0
+                  ? req.body.wordCountExtraction.medianBodyFontSize
+                  : 11,
+              numPages:
+                typeof req.body.wordCountExtraction.numPages === "number" &&
+                req.body.wordCountExtraction.numPages > 0
+                  ? Math.round(req.body.wordCountExtraction.numPages)
+                  : 1,
+            }
+          : null;
 
       let preScanSummary = "";
+      let structuredExtraction = incomingExtraction;
       let deterministicWordCount: ReturnType<typeof calculateGeographyCWKWords> | null = null;
       let contentsPayload: any[] = [];
       if (text && text.startsWith("data:")) {
@@ -941,29 +998,59 @@ Constraints:
           const base64Data = matches[2];
           let segmentedPageText = "";
           if (mimeType === "application/pdf") {
-            try {
-              const parser = new PDFParse({ data: Buffer.from(base64Data, "base64") });
+            const pdfBuffer = Buffer.from(base64Data, "base64");
+            if (!structuredExtraction) {
               try {
-                const parsed = await parser.getText();
-                if (Array.isArray(parsed.pages) && parsed.pages.length > 0) {
-                  segmentedPageText = parsed.pages
-                    .map((p: any) => `=== PAGE ${p.num} ===\n${p.text || ""}`)
-                    .join("\n\n");
+                const pdfjsLib: any = await import("pdfjs-dist/legacy/build/pdf.mjs");
+                const loadingTask = pdfjsLib.getDocument({
+                  data: new Uint8Array(pdfBuffer),
+                  useSystemFonts: true,
+                  disableFontFace: true,
+                  isEvalSupported: false,
+                });
+                const pdfDoc = await loadingTask.promise;
+                try {
+                  const extracted = await extractStructuredPdfFromDoc(pdfDoc);
+                  structuredExtraction = {
+                    blocks: extracted.blocks,
+                    medianBodyFontSize: extracted.medianBodyFontSize,
+                    numPages: extracted.numPages,
+                  };
+                  segmentedPageText = extracted.pageSegmentedText;
+                } finally {
+                  await pdfDoc.destroy().catch(() => {});
                 }
-              } finally {
-                await parser.destroy();
+              } catch (pdfjsErr) {
+                console.warn("pdfjs legacy layout extraction failed, falling back to PDFParse:", pdfjsErr);
               }
-            } catch (pdfErr) {
-              console.warn("Could not extract segmented pages from base64 PDF:", pdfErr);
+            }
+            if (!segmentedPageText) {
+              try {
+                const parser = new PDFParse({ data: pdfBuffer });
+                try {
+                  const parsed = await parser.getText();
+                  if (Array.isArray(parsed.pages) && parsed.pages.length > 0) {
+                    segmentedPageText = parsed.pages
+                      .map((p: any) => `=== PAGE ${p.num} ===\n${p.text || ""}`)
+                      .join("\n\n");
+                  }
+                } finally {
+                  await parser.destroy();
+                }
+              } catch (pdfErr) {
+                console.warn("Could not extract segmented pages from base64 PDF:", pdfErr);
+              }
             }
           }
           if (segmentedPageText) {
             preScanSummary = formatCompletenessPreScanForPrompt(
               analyzeCourseworkCompleteness(segmentedPageText)
             );
-            deterministicWordCount = calculateGeographyCWKWords(segmentedPageText, {
-              wordLimit: requestedWordLimit,
-            });
+            if (!structuredExtraction) {
+              deterministicWordCount = calculateGeographyCWKWords(segmentedPageText, {
+                wordLimit: requestedWordLimit,
+              });
+            }
           }
           const systemPrompt = buildCwkEvaluationSystemPrompt(preScanSummary);
           contentsPayload = [
@@ -988,19 +1075,32 @@ Constraints:
           preScanSummary = formatCompletenessPreScanForPrompt(
             analyzeCourseworkCompleteness(text)
           );
-          deterministicWordCount = calculateGeographyCWKWords(text, {
-            wordLimit: requestedWordLimit,
-          });
+          if (!structuredExtraction) {
+            deterministicWordCount = calculateGeographyCWKWords(text, {
+              wordLimit: requestedWordLimit,
+            });
+          }
         }
         const systemPrompt = buildCwkEvaluationSystemPrompt(preScanSummary);
         contentsPayload = [text, systemPrompt];
       }
 
       const ai = getGenAI();
-      const response = await generateContentWithRetry(ai, "gemini-3.1-pro-preview", contentsPayload, {
-        responseMimeType: "application/json",
-        maxOutputTokens: 8192
-      });
+      const [response, blockClassification] = await Promise.all([
+        generateContentWithRetry(ai, "gemini-3.1-pro-preview", contentsPayload, {
+          responseMimeType: "application/json",
+          maxOutputTokens: 8192
+        }),
+        structuredExtraction
+          ? classifyBlocksWithGemini(
+              ai,
+              generateContentWithRetry,
+              structuredExtraction.blocks,
+              structuredExtraction.medianBodyFontSize,
+              structuredExtraction.numPages
+            )
+          : Promise.resolve(null),
+      ]);
       
       if (!response.text) throw new Error("No text in response");
       
@@ -1012,7 +1112,15 @@ Constraints:
       }
       
       let result = postProcessEvaluationResult(JSON.parse(rawText));
-      if (deterministicWordCount) {
+
+      if (structuredExtraction && blockClassification) {
+        const classifiedBlocks = applyBlockClassificationsAndOverrides(
+          structuredExtraction.blocks,
+          blockClassification.classifications
+        );
+        deterministicWordCount = buildWordCountResultFromBlocks(classifiedBlocks, {
+          wordLimit: requestedWordLimit,
+        });
         result.word_counts = {
           evaluated_payload: deterministicWordCount.evaluated_payload,
           excluded_ancillaries: deterministicWordCount.excluded_ancillaries,
@@ -1025,6 +1133,29 @@ Constraints:
           overshoot_page: deterministicWordCount.overshoot.page ?? undefined,
           cutoff_anchor_quote: deterministicWordCount.overshoot.cutoffAnchorQuote || undefined,
           breakdown: deterministicWordCount.breakdown,
+          category_breakdown: deterministicWordCount.categoryBreakdown,
+          classification_source: blockClassification.source,
+          block_classifications:
+            Object.keys(blockClassification.classifications).length > 0
+              ? blockClassification.classifications
+              : undefined,
+          median_body_font_size: structuredExtraction.medianBodyFontSize,
+        };
+      } else if (deterministicWordCount) {
+        result.word_counts = {
+          evaluated_payload: deterministicWordCount.evaluated_payload,
+          excluded_ancillaries: deterministicWordCount.excluded_ancillaries,
+          raw_file_extract: deterministicWordCount.raw_file_extract,
+          word_limit: deterministicWordCount.wordLimit,
+          warning_word_limit: deterministicWordCount.warningWordLimit,
+          is_in_warning_zone: deterministicWordCount.warningZone.isInWarningZone,
+          is_overshoot: deterministicWordCount.overshoot.isOvershoot,
+          overshoot_by: deterministicWordCount.overshoot.overshootBy,
+          overshoot_page: deterministicWordCount.overshoot.page ?? undefined,
+          cutoff_anchor_quote: deterministicWordCount.overshoot.cutoffAnchorQuote || undefined,
+          breakdown: deterministicWordCount.breakdown,
+          category_breakdown: deterministicWordCount.categoryBreakdown,
+          classification_source: "heuristic",
         };
       }
       

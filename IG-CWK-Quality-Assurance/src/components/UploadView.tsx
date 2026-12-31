@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { FolderOpen, Moon, LogOut, FileText, Upload, Trash2, Sun, ChevronRight, Loader2, ChevronDown, Plus } from 'lucide-react';
 import { StudentSubmission, loadDirectoryData, loadStructure, createClass, createAssignment } from '../db';
 import ClassBatchTab from './ClassBatchTab';
-import { extractPageSegmentedTextFromPdf } from '../utils/pdfTextExtractor';
+import { extractStructuredPdfFromFile, type StructuredPdfExtraction } from '../utils/pdfTextExtractor';
 
 interface UploadViewProps {
   onUploadComplete: (
@@ -10,7 +10,8 @@ interface UploadViewProps {
     title: string, 
     file?: File | null, 
     stage?: 'Draft' | 'Final',
-    classInfo?: { className: string; assignmentName: string }
+    classInfo?: { className: string; assignmentName: string },
+    wordCountExtraction?: StructuredPdfExtraction | null
   ) => void;
   onCompareComplete: (
     cwk1: any, 
@@ -39,6 +40,7 @@ export default function UploadView({ onUploadComplete, onCompareComplete, onClas
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
 
   const [fileContent, setFileContent] = useState<string>('');
+  const [fileExtraction, setFileExtraction] = useState<StructuredPdfExtraction | null>(null);
   const [isCompressing, setIsCompressing] = useState(false);
 
   // Directory & Class Structure Data
@@ -122,16 +124,19 @@ export default function UploadView({ onUploadComplete, onCompareComplete, onClas
     e: React.ChangeEvent<HTMLInputElement>, 
     setFile: React.Dispatch<React.SetStateAction<File | null>>,
     setCompressing: React.Dispatch<React.SetStateAction<boolean>>,
-    setContent: React.Dispatch<React.SetStateAction<string>>
+    setContent: React.Dispatch<React.SetStateAction<string>>,
+    setExtraction?: React.Dispatch<React.SetStateAction<StructuredPdfExtraction | null>>
   ) => {
     const file = e.target.files?.[0];
     if (file) {
       setFile(file);
       setCompressing(true);
+      setExtraction?.(null);
       try {
-        const text = await extractPageSegmentedTextFromPdf(file);
-        if (text && text.trim().length > 0) {
-          setContent(text);
+        const extraction = await extractStructuredPdfFromFile(file);
+        if (extraction.pageSegmentedText && extraction.pageSegmentedText.trim().length > 0) {
+          setContent(extraction.pageSegmentedText);
+          setExtraction?.(extraction);
         } else {
           const reader = new FileReader();
           reader.onload = (ev) => { setContent(ev.target?.result as string); };
@@ -177,7 +182,7 @@ export default function UploadView({ onUploadComplete, onCompareComplete, onClas
         const resolvedClass = prefilledStudent?.className || selectedClass || fallbackClass;
         const resolvedAssignment = prefilledStudent?.assignmentName || selectedAssignment || fallbackAsn;
         const classInfo = { className: resolvedClass, assignmentName: resolvedAssignment };
-        onUploadComplete(textToAnalyze, docTitle, selectedFile, stage, classInfo);
+        onUploadComplete(textToAnalyze, docTitle, selectedFile, stage, classInfo, fileExtraction);
       }
     } else {
       // COMPARE mode
@@ -465,7 +470,7 @@ export default function UploadView({ onUploadComplete, onCompareComplete, onClas
                   {/* Dropzone */}
                   {selectedFile ? (
                     <div className="relative border border-blue-400 dark:border-blue-500 rounded-2xl py-24 flex flex-col items-center justify-center bg-blue-50/20 dark:bg-blue-900/10 transition-all">
-                      <button onClick={() => { setSelectedFile(null); setFileContent(''); }} className="absolute top-4 right-4 text-red-500 hover:text-red-600 dark:hover:text-red-400 transition-colors p-2 bg-red-50/50 hover:bg-red-100 dark:bg-red-900/20 dark:hover:bg-red-900/40 rounded-full">
+                      <button onClick={() => { setSelectedFile(null); setFileContent(''); setFileExtraction(null); }} className="absolute top-4 right-4 text-red-500 hover:text-red-600 dark:hover:text-red-400 transition-colors p-2 bg-red-50/50 hover:bg-red-100 dark:bg-red-900/20 dark:hover:bg-red-900/40 rounded-full">
                         <Trash2 className="w-5 h-5" />
                       </button>
                       <div className="bg-blue-100 dark:bg-blue-900/40 text-blue-600 dark:text-blue-400 p-4 rounded-2xl w-16 h-16 mb-4 flex items-center justify-center">
@@ -487,7 +492,7 @@ export default function UploadView({ onUploadComplete, onCompareComplete, onClas
                         type="file" 
                         accept=".pdf" 
                         className="hidden" 
-                        onChange={(e) => handleFileUpload(e, setSelectedFile, setIsCompressing, setFileContent)}
+                        onChange={(e) => handleFileUpload(e, setSelectedFile, setIsCompressing, setFileContent, setFileExtraction)}
                       />
                       <div className="bg-slate-100 dark:bg-slate-700 group-hover:bg-blue-100 dark:group-hover:bg-blue-900/40 text-slate-400 dark:text-slate-500 group-hover:text-blue-600 dark:group-hover:text-blue-400 p-4 rounded-2xl w-16 h-16 mb-4 flex items-center justify-center transition-colors">
                         <Upload className="w-8 h-8" />

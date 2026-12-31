@@ -4,8 +4,13 @@ import { StudentSubmission, uploadSubmissionPdf } from '../db';
 import { EvaluationResult, ComparativeEvaluationResult } from '../types';
 import { parseCandidateName } from '../nameParser';
 import { normalizeEvaluationResult } from '../utils/ragStyles';
-import { extractPageSegmentedTextFromPdf } from '../utils/pdfTextExtractor';
-import { calculateGeographyCWKWords } from '../utils/cwkGradingRules';
+import { extractStructuredPdfFromFile, type StructuredPdfExtraction } from '../utils/pdfTextExtractor';
+import {
+  applyBlockClassificationsAndOverrides,
+  buildWordCountResultFromBlocks,
+  calculateGeographyCWKWords,
+} from '../utils/cwkGradingRules';
+import { requestBlockClassifications } from '../utils/wordCountBlockClassifier';
 
 interface BulkFinalModalProps {
   isOpen: boolean;
@@ -21,6 +26,7 @@ interface BulkMember extends Omit<StudentSubmission, 'status'> {
   status: 'DRAFT' | 'READY' | 'GRADING' | 'DONE' | 'ERROR';
   file?: File;
   fileContent?: string;
+  wordCountExtraction?: StructuredPdfExtraction;
   error?: string;
   newFinalEvaluation?: EvaluationResult;
   newComparativeEvaluation?: ComparativeEvaluationResult;
@@ -50,10 +56,16 @@ export default function BulkFinalModal({ isOpen, onClose, students, currentClass
     if (!file) return;
 
     try {
-      const text = await extractPageSegmentedTextFromPdf(file);
+      const extraction = await extractStructuredPdfFromFile(file);
       setMembers(prev => prev.map(m => {
         if (m.id === id) {
-          return { ...m, file, fileContent: text, status: 'READY' };
+          return {
+            ...m,
+            file,
+            fileContent: extraction.pageSegmentedText,
+            wordCountExtraction: extraction,
+            status: 'READY',
+          };
         }
         return m;
       }));
@@ -98,7 +110,24 @@ export default function BulkFinalModal({ isOpen, onClose, students, currentClass
                     // But we want to store it as a Final piece and have its criteria scores.
                     // Wait, the compare prompt returns `cwk2_total_score` and `cwk1_total_score` and `criteria` array.
                     // We can map this to a regular evaluation for Final.
-                    const finalWordCount = calculateGeographyCWKWords(finalContent);
+                    let finalWordCount = calculateGeographyCWKWords(finalContent);
+                    let classificationSource: 'llm_verified' | 'heuristic' = 'heuristic';
+                    let blockClassifications: Record<string, any> | undefined;
+                    let medianBodyFontSize: number | undefined;
+                    if (student.wordCountExtraction && student.wordCountExtraction.blocks.length > 0) {
+                      const cls = await requestBlockClassifications(student.wordCountExtraction);
+                      const classifiedBlocks = applyBlockClassificationsAndOverrides(
+                        student.wordCountExtraction.blocks,
+                        cls.classifications
+                      );
+                      finalWordCount = buildWordCountResultFromBlocks(classifiedBlocks);
+                      classificationSource = cls.source;
+                      blockClassifications =
+                        Object.keys(cls.classifications).length > 0
+                          ? cls.classifications
+                          : undefined;
+                      medianBodyFontSize = student.wordCountExtraction.medianBodyFontSize;
+                    }
                     const finalEval = normalizeEvaluationResult({
                        total_score: data.cwk2_total_score || 0,
                        moderator_executive_summary: "Comparative Analysis: " + (data.moderator_executive_summary || ""),
@@ -114,6 +143,10 @@ export default function BulkFinalModal({ isOpen, onClose, students, currentClass
                          overshoot_page: finalWordCount.overshoot.page ?? undefined,
                          cutoff_anchor_quote: finalWordCount.overshoot.cutoffAnchorQuote || undefined,
                          breakdown: finalWordCount.breakdown,
+                         category_breakdown: finalWordCount.categoryBreakdown,
+                         classification_source: classificationSource,
+                         block_classifications: blockClassifications,
+                         median_body_font_size: medianBodyFontSize,
                        },
                        scores: {
                          ao1_knowledge: {

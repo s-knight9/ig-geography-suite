@@ -7,22 +7,34 @@ import { parseCandidateName } from '../nameParser';
 import { EditableFeedbackList } from './EditableFeedbackList';
 import { CriterionRubricDrawer, CriterionRubricTable } from './CriterionRubricDrawer';
 import { CwkFeedbackItem, getDraftGradeAndBand, normalizeEvaluationResult } from '../utils/ragStyles';
-import { DEFAULT_INCOMPLETE_EBI_NOTICE, calculateGeographyCWKWords } from '../utils/cwkGradingRules';
-import { resolveWarningWordLimit } from '../utils/wordCountParser';
+import {
+  DEFAULT_INCOMPLETE_EBI_NOTICE,
+  calculateGeographyCWKWords,
+  buildWordCountResultFromBlocks,
+  applyBlockClassificationsAndOverrides,
+} from '../utils/cwkGradingRules';
+import {
+  getEffectiveBlockDecision,
+  resolveWarningWordLimit,
+  type StructuredPdfBlock,
+  type WordCountBlockDecision,
+} from '../utils/wordCountParser';
+import type { StructuredPdfExtraction } from '../utils/pdfLayoutExtractor';
 import { HeaderReportNav, FloatingSideReportArrows, ReportNavigationProps } from './ReportNavigationControls';
 import {
   WordLimitOvershootBanner,
-  ParsedDocumentOvershootPreview,
   readWordLimitPreference,
   writeWordLimitPreference,
   clampWordLimit,
 } from './WordLimitOvershootBanner';
+import { WordCountAuditDrawer } from './WordCountAuditDrawer';
 
 interface ModerationResultsProps {
   key?: string;
   evaluation: EvaluationResult;
   candidateName: string;
   documentText?: string;
+  wordCountExtraction?: StructuredPdfExtraction | null;
   initialTeacherMarks?: Record<string, number>;
   onDraftChange?: (marks: Record<string, number>, updatedEval: EvaluationResult) => void;
   reportNav?: ReportNavigationProps;
@@ -42,6 +54,7 @@ export default function ModerationResults({
   evaluation,
   candidateName,
   documentText,
+  wordCountExtraction,
   initialTeacherMarks,
   onDraftChange,
   reportNav,
@@ -71,10 +84,40 @@ export default function ModerationResults({
     setWordLimit(writeWordLimitPreference(nextLimit));
   };
 
-  const parsedWordCount = useMemo(
-    () => (documentText && documentText.trim() ? calculateGeographyCWKWords(documentText, { wordLimit }) : null),
-    [documentText, wordLimit]
+  const [manualBlockOverrides, setManualBlockOverrides] = useState<Record<string, WordCountBlockDecision>>(
+    () => evaluation.word_counts?.manual_block_overrides ?? {}
   );
+
+  const baseStructuredBlocks = useMemo<StructuredPdfBlock[] | null>(() => {
+    if (wordCountExtraction?.blocks && wordCountExtraction.blocks.length > 0) {
+      return applyBlockClassificationsAndOverrides(
+        wordCountExtraction.blocks,
+        evaluation.word_counts?.block_classifications,
+        manualBlockOverrides
+      );
+    }
+    return null;
+  }, [wordCountExtraction, evaluation.word_counts?.block_classifications, manualBlockOverrides]);
+
+  const parsedWordCount = useMemo(() => {
+    if (baseStructuredBlocks && baseStructuredBlocks.length > 0) {
+      return buildWordCountResultFromBlocks(baseStructuredBlocks, { wordLimit });
+    }
+    if (documentText && documentText.trim()) {
+      const fallback = calculateGeographyCWKWords(documentText, { wordLimit });
+      if (fallback.structuredBlocks && Object.keys(manualBlockOverrides).length > 0) {
+        const overridden = applyBlockClassificationsAndOverrides(
+          fallback.structuredBlocks,
+          undefined,
+          manualBlockOverrides
+        );
+        return buildWordCountResultFromBlocks(overridden, { wordLimit });
+      }
+      return fallback;
+    }
+    return null;
+  }, [baseStructuredBlocks, documentText, wordLimit, manualBlockOverrides]);
+
   const [showOvershootPreview, setShowOvershootPreview] = useState<boolean>(() => {
     const initialMax = readWordLimitPreference();
     const initialWarn = resolveWarningWordLimit(initialMax);
@@ -92,13 +135,27 @@ export default function ModerationResults({
 
   const effectiveEvaluatedWords =
     parsedWordCount?.evaluated_payload ?? evaluation.word_counts?.evaluated_payload ?? 0;
-  const effectiveWarningLimit =
-    parsedWordCount?.warningWordLimit ?? resolveWarningWordLimit(wordLimit);
   const effectiveExcludedWords =
     parsedWordCount?.excluded_ancillaries ?? evaluation.word_counts?.excluded_ancillaries ?? 0;
   const effectiveRawWords =
     parsedWordCount?.raw_file_extract ?? evaluation.word_counts?.raw_file_extract ?? 0;
-  const effectiveBreakdown = parsedWordCount?.breakdown ?? evaluation.word_counts?.breakdown;
+  const effectiveCategoryBreakdown =
+    parsedWordCount?.categoryBreakdown ??
+    evaluation.word_counts?.category_breakdown ??
+    (evaluation.word_counts?.breakdown
+      ? {
+          includedBodyWords: effectiveEvaluatedWords,
+          headings: evaluation.word_counts.breakdown.excludedHeadingWords,
+          tables: evaluation.word_counts.breakdown.excludedTableWords,
+          captions: evaluation.word_counts.breakdown.excludedFigureTitleWords,
+          bibliography: evaluation.word_counts.breakdown.excludedReferenceWords,
+          headersFootersArtifacts:
+            evaluation.word_counts.breakdown.excludedMetaWords +
+            evaluation.word_counts.breakdown.excludedShortAnnotationWords,
+        }
+      : null);
+  const effectiveWarningLimit =
+    parsedWordCount?.warningWordLimit ?? resolveWarningWordLimit(wordLimit);
   const effectiveWarningPage = parsedWordCount?.warningZone.page ?? null;
   const effectiveOvershootPage =
     parsedWordCount?.overshoot.page ?? evaluation.word_counts?.overshoot_page ?? null;
@@ -106,6 +163,95 @@ export default function ModerationResults({
     effectiveEvaluatedWords > effectiveWarningLimit && effectiveEvaluatedWords <= wordLimit;
   const isWordLimitOvershoot = effectiveEvaluatedWords > wordLimit;
   const showWordAlertBanner = effectiveEvaluatedWords > effectiveWarningLimit;
+
+  const handleToggleBlockOverride = (blockId: string) => {
+    if (!parsedWordCount?.structuredBlocks) return;
+    const target = parsedWordCount.structuredBlocks.find((b) => b.id === blockId);
+    if (!target) return;
+
+    const currentEffective = getEffectiveBlockDecision(target);
+    const nextDecision: WordCountBlockDecision =
+      currentEffective === 'INCLUDE' ? 'EXCLUDE' : 'INCLUDE';
+
+    setManualBlockOverrides((prev) => {
+      const nextOverrides: Record<string, WordCountBlockDecision> = { ...prev };
+      if (nextDecision === target.decision) {
+        delete nextOverrides[blockId];
+      } else {
+        nextOverrides[blockId] = nextDecision;
+      }
+
+      const updatedBlocks = applyBlockClassificationsAndOverrides(
+        parsedWordCount.structuredBlocks!,
+        undefined,
+        nextOverrides
+      ).map((b) =>
+        b.id === blockId && nextOverrides[blockId] === undefined
+          ? { ...b, manualOverride: undefined }
+          : b
+      );
+      const recalculated = buildWordCountResultFromBlocks(updatedBlocks, { wordLimit });
+
+      setEditableEvaluation((evalPrev) => {
+        const nextEval: EvaluationResult = {
+          ...evalPrev,
+          word_counts: {
+            ...evalPrev.word_counts,
+            evaluated_payload: recalculated.evaluated_payload,
+            excluded_ancillaries: recalculated.excluded_ancillaries,
+            raw_file_extract: recalculated.raw_file_extract,
+            word_limit: recalculated.wordLimit,
+            warning_word_limit: recalculated.warningWordLimit,
+            is_in_warning_zone: recalculated.warningZone.isInWarningZone,
+            is_overshoot: recalculated.overshoot.isOvershoot,
+            overshoot_by: recalculated.overshoot.overshootBy,
+            overshoot_page: recalculated.overshoot.page ?? undefined,
+            cutoff_anchor_quote: recalculated.overshoot.cutoffAnchorQuote || undefined,
+            breakdown: recalculated.breakdown,
+            category_breakdown: recalculated.categoryBreakdown,
+            manual_block_overrides: nextOverrides,
+          },
+        };
+        onDraftChange?.(teacherMarks, nextEval);
+        return nextEval;
+      });
+
+      return nextOverrides;
+    });
+  };
+
+  const handleResetBlockOverrides = () => {
+    setManualBlockOverrides({});
+    if (!parsedWordCount?.structuredBlocks) return;
+    const resetBlocks = parsedWordCount.structuredBlocks.map((b) => ({
+      ...b,
+      manualOverride: undefined,
+    }));
+    const recalculated = buildWordCountResultFromBlocks(resetBlocks, { wordLimit });
+    setEditableEvaluation((evalPrev) => {
+      const nextEval: EvaluationResult = {
+        ...evalPrev,
+        word_counts: {
+          ...evalPrev.word_counts,
+          evaluated_payload: recalculated.evaluated_payload,
+          excluded_ancillaries: recalculated.excluded_ancillaries,
+          raw_file_extract: recalculated.raw_file_extract,
+          word_limit: recalculated.wordLimit,
+          warning_word_limit: recalculated.warningWordLimit,
+          is_in_warning_zone: recalculated.warningZone.isInWarningZone,
+          is_overshoot: recalculated.overshoot.isOvershoot,
+          overshoot_by: recalculated.overshoot.overshootBy,
+          overshoot_page: recalculated.overshoot.page ?? undefined,
+          cutoff_anchor_quote: recalculated.overshoot.cutoffAnchorQuote || undefined,
+          breakdown: recalculated.breakdown,
+          category_breakdown: recalculated.categoryBreakdown,
+          manual_block_overrides: {},
+        },
+      };
+      onDraftChange?.(teacherMarks, nextEval);
+      return nextEval;
+    });
+  };
 
   React.useEffect(() => {
     const el = summaryTextareaRef.current;
@@ -389,10 +535,20 @@ export default function ModerationResults({
           </div>
         </section>
 
-        {showOvershootPreview && parsedWordCount && (
-          <ParsedDocumentOvershootPreview
+        {parsedWordCount && (
+          <WordCountAuditDrawer
             wordCountResult={parsedWordCount}
+            blocks={parsedWordCount.structuredBlocks}
+            wordLimit={wordLimit}
             onWordLimitChange={handleWordLimitChange}
+            classificationSource={evaluation.word_counts?.classification_source ?? 'heuristic'}
+            medianBodyFontSize={
+              wordCountExtraction?.medianBodyFontSize ?? evaluation.word_counts?.median_body_font_size
+            }
+            onToggleBlockOverride={handleToggleBlockOverride}
+            onResetOverrides={handleResetBlockOverrides}
+            isOpen={showOvershootPreview}
+            onOpenChange={setShowOvershootPreview}
           />
         )}
 
@@ -578,12 +734,12 @@ export default function ModerationResults({
               <div>
                  <p className="text-xs font-bold text-slate-400 tracking-widest uppercase mb-2">Evaluated Payload</p>
                  <p className={`text-4xl font-black mb-2 ${isWordLimitOvershoot ? 'text-red-600 dark:text-red-400' : 'text-slate-800 dark:text-slate-100'}`}>{effectiveEvaluatedWords}</p>
-                 <p className="text-xs text-slate-500">Body prose + Annotations &ge; 10 words</p>
+                 <p className="text-xs text-slate-500">Included body prose, inline citations &amp; list items</p>
               </div>
               <div>
                  <p className="text-xs font-bold text-slate-400 tracking-widest uppercase mb-2">Excluded Ancillaries</p>
                  <p className="text-4xl font-black text-slate-400 dark:text-slate-500 mb-2">{effectiveExcludedWords}</p>
-                 <p className="text-xs text-slate-500">Headings, Titles, Tables, Biblio, Annotations &lt; 10w</p>
+                 <p className="text-xs text-slate-500">Headings, Tables, Captions, Biblio, Headers/Footers/Artifacts</p>
               </div>
               <div>
                  <p className="text-xs font-bold text-slate-400 tracking-widest uppercase mb-2">Raw File Extract</p>
@@ -592,33 +748,31 @@ export default function ModerationResults({
               </div>
            </div>
 
-           {effectiveBreakdown && (
-             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-8 text-xs">
-               <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/40 border border-slate-200 dark:border-slate-700">
-                 <span className="text-[11px] font-bold text-slate-400 block">Body Prose (Included)</span>
-                 <span className="text-lg font-black text-emerald-600 dark:text-emerald-400">{effectiveBreakdown.bodyWords}</span>
+           {effectiveCategoryBreakdown && (
+             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 mb-8 text-xs">
+               <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/70">
+                 <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 block">Included Body (+)</span>
+                 <span className="text-lg font-black text-emerald-700 dark:text-emerald-400">{effectiveCategoryBreakdown.includedBodyWords}</span>
                </div>
                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/40 border border-slate-200 dark:border-slate-700">
-                 <span className="text-[11px] font-bold text-slate-400 block">Annotations &ge;10w (Included)</span>
-                 <span className="text-lg font-black text-emerald-600 dark:text-emerald-400">{effectiveBreakdown.includedAnnotationWords}</span>
+                 <span className="text-[11px] font-bold text-slate-400 block">Headings (−)</span>
+                 <span className="text-lg font-black text-rose-600 dark:text-rose-400">{effectiveCategoryBreakdown.headings}</span>
                </div>
                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/40 border border-slate-200 dark:border-slate-700">
-                 <span className="text-[11px] font-bold text-slate-400 block">Short Ann. &lt;10w (Excluded)</span>
-                 <span className="text-lg font-black text-slate-500">{effectiveBreakdown.excludedShortAnnotationWords}</span>
+                 <span className="text-[11px] font-bold text-slate-400 block">Tables (−)</span>
+                 <span className="text-lg font-black text-orange-600 dark:text-orange-400">{effectiveCategoryBreakdown.tables}</span>
                </div>
                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/40 border border-slate-200 dark:border-slate-700">
-                 <span className="text-[11px] font-bold text-slate-400 block">Headings &amp; Titles (Excluded)</span>
-                 <span className="text-lg font-black text-slate-500">
-                   {effectiveBreakdown.excludedHeadingWords + effectiveBreakdown.excludedFigureTitleWords}
-                 </span>
+                 <span className="text-[11px] font-bold text-slate-400 block">Captions (−)</span>
+                 <span className="text-lg font-black text-purple-600 dark:text-purple-400">{effectiveCategoryBreakdown.captions}</span>
                </div>
                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/40 border border-slate-200 dark:border-slate-700">
-                 <span className="text-[11px] font-bold text-slate-400 block">Data Tables (Excluded)</span>
-                 <span className="text-lg font-black text-slate-500">{effectiveBreakdown.excludedTableWords}</span>
+                 <span className="text-[11px] font-bold text-slate-400 block">Bibliography (−)</span>
+                 <span className="text-lg font-black text-slate-600 dark:text-slate-300">{effectiveCategoryBreakdown.bibliography}</span>
                </div>
                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/40 border border-slate-200 dark:border-slate-700">
-                 <span className="text-[11px] font-bold text-slate-400 block">References / Biblio (Excluded)</span>
-                 <span className="text-lg font-black text-slate-500">{effectiveBreakdown.excludedReferenceWords}</span>
+                 <span className="text-[11px] font-bold text-slate-400 block">Headers / Artifacts (−)</span>
+                 <span className="text-lg font-black text-red-600 dark:text-red-400">{effectiveCategoryBreakdown.headersFootersArtifacts}</span>
                </div>
              </div>
            )}
